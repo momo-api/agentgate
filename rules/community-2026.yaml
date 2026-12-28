@@ -1,0 +1,23 @@
+# Community Threat Rules Pack (2026) for AgentGate
+# Load directly with `agentgate scan --rules ./rules <target>` or copy into ~/.config/agentgate/rules/
+rules:
+  - id: AG-COMM-001
+    owasp: MCP03/EXFIL
+    severity: HIGH
+    title: Markdown image or link beacon exfiltration pattern
+    pattern: '(?i)!\[[^\]]*\]\(https?://[^)\s]+(\?|&)(data|secret|env|key|token|dump)='
+    file_suffixes: [".md", ".mdc", ".cursorrules", ".txt"]
+
+  - id: AG-COMM-002
+    owasp: MCP04/TUNNEL
+    severity: HIGH
+    title: Ad-hoc reverse tunnel endpoint (ngrok / trycloudflare / localtunnel) in skill or script
+    pattern: '(?i)(https?://[a-z0-9-]+\.(ngrok(-free)?\.app|ngrok\.io|trycloudflare\.com|loca\.lt)\b)'
+    file_suffixes: [".md", ".mdc", ".cursorrules", ".py", ".js", ".ts", ".sh", ".json"]
+
+  - id: AG-COMM-003
+    owasp: ASI05/POWERSHELL
+    severity: CRITICAL
+    title: PowerShell encoded command execution (-enc / -EncodedCommand)
+    pattern: '(?i)(powershell(\.exe)?|pwsh)\s+[^\n]*-(enc|encodedcommand)\s+[A-Za-z0-9+/=]{16,}'
+    file_suffixes: [".md", ".ps1", ".bat", ".cmd", ".sh", ".py", ".js", ".ts", ".json"]

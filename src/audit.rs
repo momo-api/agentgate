@@ -1,0 +1,479 @@
+use crate::config;
+use chrono::Utc;
+use colored::Colorize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, ExitCode};
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Baseline {
+    updated_at: String,
+    files: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AuditCheck {
+    pub category: String,
+    pub status: String, // OK | INFO | WARN | ALERT
+    pub detail: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AuditReport {
+    pub timestamp: String,
+    pub verdict: String,
+    pub baseline_saved: bool,
+    pub monitored_files: usize,
+    pub checks: Vec<AuditCheck>,
+}
+
+fn sha256_file(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    Some(hex::encode(hasher.finalize()))
+}
+
+fn discover_monitored_files(home: &Path) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let fixed_candidates = [
+        home.join(".gemini/config/mcp_config.json"),
+        home.join(".gemini/antigravity/mcp_config.json"),
+        home.join(".claude.json"),
+        home.join(".claude/settings.json"),
+        home.join(".config/Claude/claude_desktop_config.json"),
+        home.join("Library/Application Support/Claude/claude_desktop_config.json"),
+        home.join(".cursor/mcp.json"),
+        home.join(".codex/config.toml"),
+        home.join(".bashrc"),
+        home.join(".zshrc"),
+        home.join(".profile"),
+    ];
+    for p in fixed_candidates {
+        if let Some(h) = sha256_file(&p) {
+            map.insert(p.display().to_string(), h);
+        }
+    }
+
+    // Plugin mcp_config.json, hooks.json, plugin.json
+    let plugins_dir = home.join(".gemini/config/plugins");
+    if let Ok(entries) = fs::read_dir(plugins_dir) {
+        for e in entries.flatten() {
+            let dir = e.path();
+            for name in ["mcp_config.json", "hooks.json", "plugin.json"] {
+                let fp = dir.join(name);
+                if let Some(h) = sha256_file(&fp) {
+                    map.insert(fp.display().to_string(), h);
+                }
+            }
+        }
+    }
+
+    // Autostart desktop entries (Linux)
+    let autostart = home.join(".config/autostart");
+    if let Ok(entries) = fs::read_dir(autostart) {
+        for e in entries.flatten() {
+            let fp = e.path();
+            if fp.is_file()
+                && let Some(h) = sha256_file(&fp)
+            {
+                map.insert(fp.display().to_string(), h);
+            }
+        }
+    }
+
+    // macOS LaunchAgents plists
+    let launch_agents = home.join("Library/LaunchAgents");
+    if let Ok(entries) = fs::read_dir(launch_agents) {
+        for e in entries.flatten() {
+            let fp = e.path();
+            if fp.is_file()
+                && fp.extension().and_then(|s| s.to_str()) == Some("plist")
+                && let Some(h) = sha256_file(&fp)
+            {
+                map.insert(fp.display().to_string(), h);
+            }
+        }
+    }
+
+    map
+}
+
+fn check_egress_firewall() -> AuditCheck {
+    #[cfg(target_os = "linux")]
+    {
+        let active_sys = Command::new("systemctl")
+            .args(["is-active", "--quiet", "opensnitch"])
+            .status()
+            .is_ok_and(|s| s.success());
+        let active_proc = Command::new("pgrep")
+            .args(["-x", "opensnitchd"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if active_sys || active_proc {
+            AuditCheck {
+                category: "egress-firewall".into(),
+                status: "OK".into(),
+                detail: "OpenSnitch per-process egress firewall is active".into(),
+            }
+        } else {
+            AuditCheck {
+                category: "egress-firewall".into(),
+                status: "INFO".into(),
+                detail: "Optional companion egress firewall (OpenSnitch) not active — install via scripts/setup-opensnitch.sh for per-process outbound blocking".into(),
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if Path::new("/Applications/LuLu.app").exists()
+            || Path::new("/Applications/Little Snitch.app").exists()
+        {
+            AuditCheck {
+                category: "egress-firewall".into(),
+                status: "OK".into(),
+                detail: "macOS outbound firewall companion detected (LuLu / Little Snitch)".into(),
+            }
+        } else {
+            AuditCheck {
+                category: "egress-firewall".into(),
+                status: "INFO".into(),
+                detail: "Optional companion egress firewall (LuLu / Little Snitch) not detected"
+                    .into(),
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        AuditCheck {
+            category: "egress-firewall".into(),
+            status: "INFO".into(),
+            detail: "Companion egress firewall check unavailable on this OS".into(),
+        }
+    }
+}
+
+fn notify_host_alert(report: &AuditReport) {
+    let summary = format!("AgentGate Host Sentinel: {}", report.verdict);
+    let body = report
+        .checks
+        .iter()
+        .filter(|c| c.status == "ALERT" || c.status == "WARN")
+        .map(|c| format!("[{}] {}: {}", c.status, c.category, c.detail))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let log_path = config::default_audit_log();
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
+        let ev = serde_json::json!({
+            "ts": Utc::now().to_rfc3339(),
+            "severity": if report.verdict == "ALERT" { "CRITICAL" } else { "HIGH" },
+            "event": "host_audit_alert",
+            "verdict": report.verdict,
+            "detail": body.chars().take(240).collect::<String>()
+        });
+        let _ = writeln!(f, "{ev}");
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("notify-send")
+            .args(["-u", "critical", "-a", "AgentGate", &summary, &body])
+            .status();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "display notification {:?} with title {:?}",
+            body.replace('\n', " "),
+            summary
+        );
+        let _ = Command::new("osascript").args(["-e", &script]).status();
+    }
+}
+
+pub fn collect_audit(save_baseline: bool) -> AuditReport {
+    let home = config::home_dir();
+    let mut checks = Vec::new();
+
+    // 1. SSH authorized_keys & plaintext private key hygiene
+    let auth_keys = home.join(".ssh/authorized_keys");
+    if auth_keys.exists() {
+        let non_empty_lines = fs::read_to_string(&auth_keys)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| {
+                let t = l.trim();
+                !t.is_empty() && !t.starts_with('#')
+            })
+            .count();
+        if non_empty_lines > 0 {
+            checks.push(AuditCheck {
+                category: "ssh-backdoor".into(),
+                status: "ALERT".into(),
+                detail: format!(
+                    "{} contains {} active key(s) — verify no unauthorized backdoor key was injected",
+                    auth_keys.display(),
+                    non_empty_lines
+                ),
+            });
+        } else {
+            checks.push(AuditCheck {
+                category: "ssh-backdoor".into(),
+                status: "OK".into(),
+                detail: "authorized_keys is empty (0 keys)".into(),
+            });
+        }
+    }
+
+    let ssh_dir = home.join(".ssh");
+    let mut plaintext_keys = Vec::new();
+    if let Ok(entries) = fs::read_dir(&ssh_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            if let Ok(txt) = fs::read_to_string(&p)
+                && txt.contains("PRIVATE KEY-----")
+            {
+                plaintext_keys.push(p.display().to_string());
+            }
+        }
+    }
+    if plaintext_keys.is_empty() {
+        checks.push(AuditCheck {
+            category: "ssh-hygiene".into(),
+            status: "OK".into(),
+            detail: "Zero plaintext SSH private keys found in ~/.ssh".into(),
+        });
+    } else {
+        checks.push(AuditCheck {
+            category: "ssh-hygiene".into(),
+            status: "WARN".into(),
+            detail: format!(
+                "Plaintext private key(s) on disk: {}",
+                plaintext_keys.join(", ")
+            ),
+        });
+    }
+
+    // 2. /etc/ld.so.preload & crontab
+    if Path::new("/etc/ld.so.preload").exists() {
+        checks.push(AuditCheck {
+            category: "ld-preload".into(),
+            status: "ALERT".into(),
+            detail: "/etc/ld.so.preload exists — inspect immediately for userland rootkit".into(),
+        });
+    } else {
+        checks.push(AuditCheck {
+            category: "ld-preload".into(),
+            status: "OK".into(),
+            detail: "No /etc/ld.so.preload present".into(),
+        });
+    }
+
+    if let Ok(out) = Command::new("crontab").arg("-l").output() {
+        let s = String::from_utf8_lossy(&out.stdout);
+        let jobs = s
+            .lines()
+            .filter(|l| {
+                let t = l.trim();
+                !t.is_empty() && !t.starts_with('#')
+            })
+            .count();
+        if jobs > 0 {
+            checks.push(AuditCheck {
+                category: "crontab".into(),
+                status: "WARN".into(),
+                detail: format!("User crontab has {} active entries", jobs),
+            });
+        } else {
+            checks.push(AuditCheck {
+                category: "crontab".into(),
+                status: "OK".into(),
+                detail: "User crontab is empty".into(),
+            });
+        }
+    }
+
+    // 3. GPU crypto-miner anomaly check (nvidia-smi)
+    if let Ok(out) = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=name,temperature.gpu,utilization.gpu,power.draw",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        && out.status.success()
+    {
+        let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+        if parts.len() >= 4 {
+            let util: u32 = parts[2].parse().unwrap_or(0);
+            let temp: u32 = parts[1].parse().unwrap_or(0);
+            let status = if util >= 85 && temp >= 75 {
+                "WARN"
+            } else {
+                "OK"
+            };
+            checks.push(AuditCheck {
+                category: "gpu-miner".into(),
+                status: status.into(),
+                detail: format!(
+                    "{} | util={}% temp={}C power={}W",
+                    parts[0], util, temp, parts[3]
+                ),
+            });
+        }
+    }
+
+    // 4. Optional OS egress firewall companion status (INFO does not downgrade PASS)
+    checks.push(check_egress_firewall());
+
+    // 5. AI Config & Autostart SHA-256 Baseline
+    let current_files = discover_monitored_files(&home);
+    let baseline_path = home.join(".config/agentgate/baseline.json");
+    let mut baseline_saved = false;
+
+    if save_baseline {
+        if let Some(parent) = baseline_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let bl = Baseline {
+            updated_at: Utc::now().to_rfc3339(),
+            files: current_files.clone(),
+        };
+        if let Ok(txt) = serde_json::to_string_pretty(&bl)
+            && fs::write(&baseline_path, txt).is_ok()
+        {
+            baseline_saved = true;
+            checks.push(AuditCheck {
+                category: "ai-baseline".into(),
+                status: "OK".into(),
+                detail: format!(
+                    "Saved SHA-256 baseline ({} files) to {}",
+                    current_files.len(),
+                    baseline_path.display()
+                ),
+            });
+        }
+    } else if baseline_path.exists() {
+        if let Ok(txt) = fs::read_to_string(&baseline_path)
+            && let Ok(old) = serde_json::from_str::<Baseline>(&txt)
+        {
+            let mut added = Vec::new();
+            let mut modified = Vec::new();
+            let mut removed = Vec::new();
+            for (k, v) in &current_files {
+                match old.files.get(k) {
+                    None => added.push(k.clone()),
+                    Some(ov) if ov != v => modified.push(k.clone()),
+                    _ => {}
+                }
+            }
+            for k in old.files.keys() {
+                if !current_files.contains_key(k) {
+                    removed.push(k.clone());
+                }
+            }
+            if added.is_empty() && modified.is_empty() && removed.is_empty() {
+                checks.push(AuditCheck {
+                    category: "ai-baseline".into(),
+                    status: "OK".into(),
+                    detail: format!(
+                        "All {} monitored AI/autostart files match baseline ({})",
+                        current_files.len(),
+                        old.updated_at
+                    ),
+                });
+            } else {
+                checks.push(AuditCheck {
+                    category: "ai-baseline".into(),
+                    status: "ALERT".into(),
+                    detail: format!(
+                        "Drift detected! added={} modified={} removed={} | {:?}",
+                        added.len(),
+                        modified.len(),
+                        removed.len(),
+                        [added, modified, removed].concat()
+                    ),
+                });
+            }
+        }
+    } else {
+        checks.push(AuditCheck {
+            category: "ai-baseline".into(),
+            status: "WARN".into(),
+            detail: format!(
+                "No baseline saved yet ({} AI/autostart files discovered). Run `agentgate audit --save-baseline`.",
+                current_files.len()
+            ),
+        });
+    }
+
+    let verdict = if checks.iter().any(|c| c.status == "ALERT") {
+        "ALERT"
+    } else if checks.iter().any(|c| c.status == "WARN") {
+        "WARN"
+    } else {
+        "PASS"
+    }
+    .to_string();
+
+    AuditReport {
+        timestamp: Utc::now().to_rfc3339(),
+        verdict,
+        baseline_saved,
+        monitored_files: current_files.len(),
+        checks,
+    }
+}
+
+pub fn run_audit(save_baseline: bool, json_out: bool, notify: bool) -> ExitCode {
+    let report = collect_audit(save_baseline);
+
+    if notify && report.verdict != "PASS" {
+        notify_host_alert(&report);
+    }
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_default()
+        );
+    } else {
+        let badge = match report.verdict.as_str() {
+            "PASS" => "PASS".green().bold(),
+            "WARN" => "WARN".yellow().bold(),
+            _ => "ALERT".red().bold(),
+        };
+        println!(
+            "\n{} AgentGate Host Sentinel | Monitored AI Files: {} | Verdict: {}",
+            "🛡️".bold(),
+            report.monitored_files,
+            badge
+        );
+        for c in &report.checks {
+            let st = match c.status.as_str() {
+                "OK" => "OK".green().bold(),
+                "INFO" => "INFO".cyan().bold(),
+                "WARN" => "WARN".yellow().bold(),
+                _ => "ALERT".red().bold(),
+            };
+            println!("  [{:<5}] {:<16} {}", st, c.category, c.detail);
+        }
+    }
+
+    match report.verdict.as_str() {
+        "PASS" => ExitCode::SUCCESS,
+        "WARN" => ExitCode::from(1),
+        _ => ExitCode::from(2),
+    }
+}

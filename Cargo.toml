@@ -1,0 +1,32 @@
+[package]
+name = "agentgate"
+version = "0.3.0"
+edition = "2024"
+description = "Local-first AI developer security gatekeeper: pre-install MCP/Skill scanner, ETDI runtime Rug-Pull proxy, cross-platform zero-trust sandbox, one-click MCP protection, and host baseline sentinel."
+license = "Apache-2.0"
+repository = "https://github.com/momo-api/agentgate"
+keywords = ["security", "mcp", "ai-agent", "sandbox", "firewall"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+chrono = { version = "0.4", features = ["clock"] }
+clap = { version = "4.5", features = ["derive"] }
+colored = "3.0"
+hex = "0.4"
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml_ng = "0.10"
+sha2 = "0.10"
+toml = "0.8"
+ureq = { version = "2.12", features = ["json"] }
+walkdir = "2.5"
+
+[dev-dependencies]
+tempfile = "3.14"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "s"
