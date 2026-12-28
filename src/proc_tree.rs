@@ -1,7 +1,10 @@
 use serde::Serialize;
+#[cfg(target_os = "linux")]
 use std::collections::HashSet;
+#[cfg(target_os = "linux")]
 use std::fs;
 
+#[allow(dead_code)]
 const AI_ORIGIN_MARKERS: &[&str] = &[
     "antigravity",
     "claude",
@@ -11,9 +14,10 @@ const AI_ORIGIN_MARKERS: &[&str] = &[
     "mcp",
     "npx",
     "uvx",
-    "momo-router",
+    "ollama",
 ];
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize)]
 pub struct ProcNode {
     pub pid: u32,
@@ -23,6 +27,7 @@ pub struct ProcNode {
     pub cmdline: String,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize)]
 pub struct ProcessLineage {
     pub chain: Vec<ProcNode>,
@@ -112,6 +117,7 @@ pub fn inspect_pid(pid: u32) -> ProcessLineage {
     }
 }
 
+#[allow(dead_code)]
 #[cfg(not(target_os = "linux"))]
 pub fn inspect_pid(pid: u32) -> ProcessLineage {
     let _ = AI_ORIGIN_MARKERS;

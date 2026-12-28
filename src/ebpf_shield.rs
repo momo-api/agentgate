@@ -1,9 +1,12 @@
 use crate::config;
 use colored::Colorize;
 use serde::Serialize;
+#[cfg(target_os = "linux")]
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+#[cfg(target_os = "linux")]
+use std::process::Command;
+use std::process::ExitCode;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ShieldStatus {
