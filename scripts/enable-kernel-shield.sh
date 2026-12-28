@@ -48,7 +48,8 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
-systemctl enable --now agentgate-shield.service
+systemctl enable agentgate-shield.service
+systemctl restart agentgate-shield.service
 systemctl status --no-pager agentgate-shield.service | head -n 12
 echo ""
 echo "AgentGate Kernel Shield enabled! Check status anytime with: agentgate shield --status"
