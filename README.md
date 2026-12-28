@@ -3,114 +3,98 @@
 [![CI](https://github.com/momo-api/agentgate/actions/workflows/ci.yml/badge.svg)](https://github.com/momo-api/agentgate/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/momo-api/agentgate)](https://github.com/momo-api/agentgate/releases)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/rust-1.98%2B-orange.svg)](https://www.rust-lang.org/)
 
-**Local-first AI Developer Security Gatekeeper (`v0.3.0`)** — Single Rust binary for **Linux & macOS**. Zero mandatory cloud uploads. Built for developers running **Claude Code, Claude Desktop, Cursor, Antigravity, Codex**, and local MCP servers.
+**AI-Era Huorong-Style Local Security Gatekeeper (`v1.0.0`)** — Single Rust binary for **Linux & macOS**. Zero mandatory cloud uploads. Combines **CO-RE eBPF LSM Kernel Credential Vault**, **VirusTotal `yara-x` Real-Time Guard + XOR Quarantine Vault**, **ETDI MCP Rug-Pull Proxy**, **Cross-Platform Zero-Trust Sandboxing**, **AI Process-Tree Lineage**, and a **Native Top-Bar Tray + Interactive Threat Popup**.
 
 ![AgentGate Demo](assets/demo.gif)
 
-> **Why AgentGate?**
-> Traditional antivirus misses AI supply-chain attacks: trojanized MCP servers (*Operation MIOU*), poisoned `skills.sh` packages (*LeaderboardCoup*), invisible Unicode instructions in `.cursorrules`, npm/PyPI lifecycle stealers, stealth prompt injection, and runtime MCP *Rug Pull* / *Tool Poisoning* (`OWASP MCP01–MCP10` & `OWASP ASI01–ASI10`).
-> AgentGate unifies **Pre-Install Static + YAML + AI Semantic Scanning**, **One-Click MCP ETDI Proxy Protection**, **Cross-Platform Zero-Trust Sandboxing**, **Periodic Host Baseline Auditing**, and a **Local EN/中文 Web Security Cockpit** in one fast Rust CLI.
+> **Why AgentGate v1.0?**
+> Traditional antivirus misses AI supply-chain attacks (poisoned `SKILL.md` / `.cursorrules`, invisible Unicode Tag blocks, MCP *Rug Pulls*, secret exfiltration). On the flip side, lightweight prompt scanners miss **OS-level kernel protection, binary ELF/Mach-O malware, real-time quarantine, and interactive popups**.
+> AgentGate v1.0 closes the full gap with a **5-layer local-first defense** designed for developers running **Claude Code, Claude Desktop, Cursor, Antigravity, Codex**, and local MCP servers.
 
-## Four-Layer Architecture
+## Five-Layer Architecture
 
 ```mermaid
-flowchart LR
-    U["AI Client<br/>(Claude / Cursor / Antigravity / Codex)"] --> L1["L1: Pre-Install Gate<br/>scan --rules --ai"]
-    U --> L2["L2: ETDI Runtime Proxy<br/>protect / proxy --pin"]
-    L2 --> L3["L3: Zero-Trust Sandbox<br/>bwrap (Linux) / Seatbelt (macOS)"]
-    L3 --> M["Untrusted MCP / Skill"]
-    L4["L4: Host Sentinel & Cockpit<br/>audit --notify / daemon / ui :17654"] -. monitors .-> U
+flowchart TB
+    K["L0 · CO-RE eBPF LSM Kernel Shield (aya)<br/>lsm/file_open · lsm/bprm_check_security · lsm/socket_connect"] --> R["L0.5 · Real-Time Guard (inotify / fanotify)<br/>YARA-X · Auto-Quarantine · AI Process Tree"]
+    R --> T["Native GTK3 Tray & Interactive Popup<br/>Keep Blocked / Restore / Trust Binary"]
+    U["AI Client<br/>(Claude / Cursor / Antigravity / Codex)"] --> L1["L1 · Pre-Install Gate<br/>scan --rules --yara --quarantine --ai"]
+    U --> L2["L2 · ETDI Runtime Proxy<br/>protect / proxy (-32004 / -32003 / MCP01)"]
+    L2 --> L3["L3 · Zero-Trust Sandbox<br/>bubblewrap (Linux) / Seatbelt (macOS)"]
+    K -. RingBuf events .-> L4["L4 · Host Sentinel & Cockpit v1.0<br/>audit --notify / daemon / ui :17654"]
+    R -. Alerts / Quarantine .-> L4
     L2 -. JSONL telemetry .-> L4
 ```
 
 | Layer | Command | What It Stops |
 | :--- | :--- | :--- |
-| **L1 · Pre-Install Gate** | `agentgate scan <path> [--rules <dir>] [--ai]` | 20 built-in rules (`AG-001`–`AG-020`) + hot-reloadable YAML rule packs: EICAR, `curl \| sh`, reverse shells, invisible Unicode/Tag-block steganography (`AG-014`), `.cursorrules`/`SKILL.md` concealment backdoors (`AG-015`), MCP tool poisoning (`AG-016`), OS keychain & cloud creds (`AG-017`), `postinstall` / `setup.py` hooks, hardcoded secrets, plus optional OpenAI-compatible LLM semantic audit. |
-| **L2 · ETDI Runtime Proxy** | `agentgate protect [--apply]` / `agentgate proxy` | **First-Trust Tool Poisoning (`-32004`), Rug Pulls (`-32003`) & Secret Leakage (`MCP01`)** — inspects & pins SHA-256 hashes of every `tools/list` schema, redacts API keys/private key headers outbound, logs complete JSONL telemetry, and wraps local client configs with automatic backups. |
-| **L3 · Zero-Trust Sandbox** | `agentgate run --sandbox [--net-none] -- <cmd>` | **Startup execution before approval prompts (`ASI05`)** — runs untrusted MCP servers or scripts inside Linux `bubblewrap` or macOS `sandbox-exec` (Seatbelt SBPL) with stripped env vars, blocked `~/.ssh`/keychains, scoped workspace mount, and optional network denial. |
-| **L4 · Host Sentinel & UI** | `agentgate daemon install` / `agentgate ui` | **Persistence & Crypto-Miners** — runs periodic `audit --notify` checks (`systemd --user` / `launchd`), verifies SHA-256 baselines across AI configs & autostart entries, checks `authorized_keys`, plaintext private keys, `crontab`, `/etc/ld.so.preload`, GPU anomalies, and exposes a local-only EN/中文 Web Cockpit on `127.0.0.1:17654`. |
+| **L0 · Kernel Shield** | `sudo bash scripts/enable-kernel-shield.sh` / `agentgate shield` | **In-kernel credential vault & egress shield** (Linux 5.7+ with `bpf` LSM + BTF): blocks unauthorized reads of `~/.ssh`, `*.kdbx`, browser stores, and AI configs via `lsm/file_open`, blocks flagged inodes via `lsm/bprm_check_security`, and enforces `BLOCKED_IPV4` via `lsm/socket_connect` with RingBuf AI process-tree telemetry. |
+| **L0.5 · Real-Time Guard & Vault** | `agentgate guard [--mode user\|fanotify]` / `agentgate quarantine` | **Drop-zone auto-quarantine & pre-exec guard**: watches `~/Downloads`, AI config dirs, and `/tmp/agentgate-drop` via `inotify` (unprivileged) or optional root `fanotify` (`FAN_OPEN_EXEC_PERM`). Threat hits are XOR-neutralized (`0xA5`, mode `0400`) in `~/.local/share/agentgate/quarantine/` with reversible restore and native desktop popup. |
+| **L1 · Pre-Install Gate** | `agentgate scan <path> [--rules] [--yara] [--quarantine] [--ai]` | 20 built-in rules + hot-reloadable YAML packs + **VirusTotal `yara-x`** binary/ELF/Mach-O/script signature engine + optional OpenAI-compatible local LLM semantic audit for stealth prompt injection. |
+| **L2 · ETDI Runtime Proxy** | `agentgate protect [--apply]` / `agentgate proxy` | First-trust tool-poisoning block (`-32004`), SHA-256 `tools/list` pinning (`-32003` Rug Pull block), outbound secret redaction (`MCP01`), and one-click MCP config wrap/revert with backups. |
+| **L3 · Zero-Trust Sandbox** | `agentgate run --sandbox [--net-none] -- <cmd>` | Linux `bubblewrap` and macOS `sandbox-exec` (Seatbelt SBPL) isolation with stripped env vars, denied credential dirs, scoped workspace mount, and optional network denial. |
+| **L4 · Sentinel, Tray & Cockpit** | `agentgate daemon install` / `agentgate ui` | Installs `systemd --user` / `launchd` units for the local EN/中文 **Web Cockpit (`127.0.0.1:17654`)**, live file guard, periodic `audit --notify` (10m), and native Ubuntu top-bar tray icon + Huorong-style popup (`scripts/agentgate-tray.py`). |
 
 ## Comparison
 
-| Feature | AgentGate | Cisco MCP Scanner | Invariant Labs | Trail of Bits | Traditional AV |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| Single Rust binary, local-first | **Yes** | Python | SaaS/Python | Python/Docs | Native agent |
-| Pre-install static + custom YAML rules | **Yes** | Partial | Partial | Manual | Signatures only |
-| Invisible Unicode / `.cursorrules` stego | **Yes (`AG-014`)** | — | — | — | — |
-| Optional local LLM semantic scan (`--ai`) | **Yes** | Cloud API | Cloud | — | — |
-| First-trust tool-poisoning block (`-32004`) | **Yes** | Scan only | Yes | — | — |
-| ETDI Rug-Pull SHA-256 pinning (`-32003`) | **Yes** | — | Partial | — | — |
-| Outbound secret redaction (`MCP01`) | **Yes** | — | Partial | — | — |
-| OS sandbox (`bwrap` / `sandbox-exec`) | **Yes** | — | — | — | — |
-| One-click MCP config wrap + revert | **Yes (`protect`)** | — | — | — | — |
-| Local Host Sentinel + Web Cockpit | **Yes** | — | — | — | Yes |
+| Capability | AgentGate v1.0 | Traditional AV | Lightweight MCP Scanners |
+| :--- | :---: | :---: | :---: |
+| Single Rust binary, local-first | **Yes** | Heavy daemon | Python/SaaS |
+| CO-RE eBPF LSM credential vault | **Yes (`aya`)** | Kernel driver | — |
+| YARA-X binary/ELF/Mach-O engine | **Yes** | Proprietary | — |
+| Real-time guard + XOR quarantine vault | **Yes** | Yes | — |
+| Native tray + interactive threat popup | **Yes (GTK3)** | Yes | — |
+| Invisible Unicode / `.cursorrules` stego | **Yes (`AG-014`)** | — | Partial |
+| MCP Rug-Pull pin + secret redaction | **Yes (`-32003`/`-32004`)** | — | Partial |
+| Optional local LLM semantic audit (`--ai`) | **Yes** | — | Cloud API |
 
 ## Quick Start
-
-### Install from Release (Linux x86_64 / macOS arm64 & x86_64)
-
-Download the archive for your platform from [GitHub Releases](https://github.com/momo-api/agentgate/releases), verify `SHA256SUMS.txt`, and place `agentgate` in your `PATH`.
 
 ### Build from Source
 
 ```bash
 git clone https://github.com/momo-api/agentgate.git
 cd agentgate
+bash bpf/build_bpf.sh            # Optional on Linux: compiles CO-RE eBPF LSM object
 cargo build --release
 install -m 755 target/release/agentgate ~/.local/bin/agentgate
+install -m 755 scripts/agentgate-tray.py ~/.local/bin/agentgate-tray
 ```
 
 ### Everyday Commands
 
 ```bash
-# 1. Inspect discovered AI clients (Antigravity, Claude Code, Claude Desktop, Cursor, Codex)
-agentgate protect --status
-
-# 2. Wrap a client's stdio MCP servers behind AgentGate ETDI proxy (creates timestamped backup)
-agentgate protect --apply --client claude-desktop
-# Revert anytime:
-agentgate protect --revert --client claude-desktop
-
-# 3. Manage hot-reloadable YAML rule packs
-agentgate rules init
-agentgate rules validate ./rules
-agentgate rules list
-
-# 4. Scan an untrusted Skill / MCP repo before installing (static + optional local LLM)
-agentgate scan ./untrusted-skill
-agentgate scan --rules ./rules ./untrusted-skill
-agentgate scan --ai --ai-url http://127.0.0.1:11434/v1/chat/completions --ai-model llama3.2 ./untrusted-skill
-
-# 5. Run untrusted code inside a zero-trust sandbox (Linux bwrap / macOS sandbox-exec)
-agentgate run --sandbox --net-none -- python3 untrusted_tool.py
-
-# 6. Install background Host Sentinel daemon (systemd --user on Linux, launchd on macOS)
+# 1. Start Cockpit UI, live file guard, desktop tray popup & 10m sentinel
 agentgate daemon install --port 17654 --interval-min 10
 agentgate audit --save-baseline
+
+# 2. Check CO-RE eBPF LSM kernel shield readiness (unprivileged)
+agentgate shield --status
+
+# 3. Optional (Linux root): activate in-kernel eBPF LSM enforcement
+sudo bash scripts/enable-kernel-shield.sh
+
+# 4. Scan untrusted Skill / MCP / binary (static + YAML + YARA-X + optional AI)
+agentgate scan ./untrusted-skill
+agentgate scan --quarantine ./suspicious-drop
+agentgate quarantine list
+agentgate yara list
+
+# 5. Manage Huorong-style HIPS policy (vault paths, trusted binaries, IP denylist)
+agentgate policy show
+agentgate policy trust-bin my-cli
+agentgate policy block-ip 198.51.100.42
+agentgate policy mode enforce
+
+# 6. Protect local AI client MCP configs (with timestamped backups + revert)
+agentgate protect --status
+agentgate protect --apply --client claude-desktop
 ```
 
-### Optional Local Config (`~/.config/agentgate/config.json`)
+## Offline Container E2E Threat-Simulation Suite (10/10)
 
-```json
-{
-  "ai_url": "http://127.0.0.1:11434/v1/chat/completions",
-  "ai_model": "llama3.2",
-  "ai_key": "ollama"
-}
-```
-
-Priority order for `--ai`: CLI flags > environment variables (`AGENTGATE_AI_URL`, `AGENTGATE_AI_MODEL`, `AGENTGATE_AI_KEY` / `OPENAI_API_KEY`) > `~/.config/agentgate/config.json` > neutral Ollama defaults.
-
-### Optional Companion Egress Firewall
-
-- **Linux (Ubuntu/Debian)**: `bash scripts/setup-opensnitch.sh` (installs `evilsocket/opensnitch`, GPL-3.0, running independently).
-- **macOS**: [LuLu](https://objective-see.org/products/lulu.html) or Little Snitch.
-
-## Offline Container E2E Threat-Simulation Suite
-
-Runs **8 controlled, 100% benign** attack simulations (EICAR, mock *LeaderboardCoup*, *Operation MIOU*, npm `postinstall`, stealth prompt injection, ETDI Rug Pull + redaction, `bwrap` containment, Host Sentinel tamper, Web Cockpit v0.3 APIs, invisible Unicode Tag-block steganography, first-trust `-32004` tool poisoning, YAML rule loading, and `protect` round-trip) inside an offline Docker container (`--network none`):
+Runs **10 controlled, 100% benign** attack simulations (EICAR, mock *LeaderboardCoup*, *Operation MIOU*, npm `postinstall`, stealth prompt injection, ETDI Rug Pull + secret redaction, `bwrap` containment, Host Sentinel tamper, Web Cockpit v1.0 10-endpoint check, invisible Unicode + first-trust `-32004` + YAML rules, `protect` round-trip, YARA-X ELF IOC + quarantine/restore, and CO-RE eBPF LSM ELF section verification):
 
 ```bash
 bash tests/container_e2e_test.sh
@@ -120,15 +104,8 @@ No live malware is ever fetched, stored, or executed.
 
 ## Open-Source Core vs Pro / Team
 
-See [docs/COMMERCIAL.md](docs/COMMERCIAL.md) for the Apache-2.0 free core vs planned Pro/Team features (real-time signed AI malware IOC feed, cross-machine encrypted sync, org policy management, SOC 2 / OWASP compliance exports).
-
-## Academic & Standards Alignment
-
-- **OWASP Top 10 for Agentic Applications (2026)** (`ASI01`, `ASI02`, `ASI04`, `ASI05`, `ASI09`)
-- **OWASP MCP Top 10** (`MCP01`, `MCP03`, `MCP04`, `MCP05`, `MCP08`, `MCP09`)
-- **ETDI** (*Mitigating Tool Squatting and Rug Pull Attacks in MCP*, Bhatt et al., arXiv 2025)
-- **MCPTox & SoK: MCP Security** (arXiv 2025–2026; DSN 2026)
+See [docs/COMMERCIAL.md](docs/COMMERCIAL.md). Core binary is **Apache-2.0**; optional companion egress firewall (`evilsocket/opensnitch`, GPL-3.0) runs independently via `bash scripts/setup-opensnitch.sh`.
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE).
+Licensed under the [Apache License, Version 2.0](LICENSE). The CO-RE eBPF LSM kernel program (`bpf/agentgate_lsm.bpf.c`) is dual-licensed `Dual BSD/GPL` as required by the Linux kernel BPF verifier.

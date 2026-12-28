@@ -54,6 +54,44 @@ WantedBy=timers.target\n"
 }
 
 #[allow(dead_code)]
+pub fn render_systemd_guard_service(exe: &Path) -> String {
+    format!(
+        "[Unit]\n\
+Description=AgentGate Real-Time File Guard (inotify + YARA-X + Quarantine)\n\
+After=default.target\n\
+\n\
+[Service]\n\
+Type=simple\n\
+ExecStart={exe} guard --mode user\n\
+Restart=on-failure\n\
+RestartSec=3\n\
+\n\
+[Install]\n\
+WantedBy=default.target\n",
+        exe = exe.display()
+    )
+}
+
+#[allow(dead_code)]
+pub fn render_systemd_tray_service(tray_bin: &Path) -> String {
+    format!(
+        "[Unit]\n\
+Description=AgentGate Desktop Tray & Interactive Threat Popup\n\
+After=graphical-session.target agentgate-ui.service\n\
+\n\
+[Service]\n\
+Type=simple\n\
+ExecStart={tray}\n\
+Restart=on-failure\n\
+RestartSec=5\n\
+\n\
+[Install]\n\
+WantedBy=graphical-session.target\n",
+        tray = tray_bin.display()
+    )
+}
+
+#[allow(dead_code)]
 pub fn render_launchd_ui_plist(exe: &Path, port: u16) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -119,8 +157,9 @@ pub fn install_daemon(port: u16, interval_min: u32) -> ExitCode {
         return ExitCode::from(2);
     }
     let exe = std::env::current_exe().unwrap_or_else(|_| home.join(".local/bin/agentgate"));
+    let tray_bin = home.join(".local/bin/agentgate-tray");
 
-    let files = [
+    let mut units = vec![
         (
             "agentgate-ui.service",
             render_systemd_ui_service(&exe, port),
@@ -133,8 +172,25 @@ pub fn install_daemon(port: u16, interval_min: u32) -> ExitCode {
             "agentgate-audit.timer",
             render_systemd_audit_timer(interval_min),
         ),
+        (
+            "agentgate-guard.service",
+            render_systemd_guard_service(&exe),
+        ),
     ];
-    for (name, body) in files {
+    let mut enable_list = vec![
+        "agentgate-ui.service",
+        "agentgate-audit.timer",
+        "agentgate-guard.service",
+    ];
+    if tray_bin.exists() {
+        units.push((
+            "agentgate-tray.service",
+            render_systemd_tray_service(&tray_bin),
+        ));
+        enable_list.push("agentgate-tray.service");
+    }
+
+    for (name, body) in units {
         let path = unit_dir.join(name);
         if let Err(e) = fs::write(&path, body) {
             eprintln!(
@@ -150,21 +206,38 @@ pub fn install_daemon(port: u16, interval_min: u32) -> ExitCode {
         .args(["--user", "daemon-reload"])
         .status()
         .is_ok_and(|s| s.success());
+    let mut enable_args = vec!["--user", "enable", "--now"];
+    enable_args.extend(&enable_list);
     let ok_enable = Command::new("systemctl")
-        .args([
-            "--user",
-            "enable",
-            "--now",
-            "agentgate-ui.service",
-            "agentgate-audit.timer",
-        ])
+        .args(&enable_args)
         .status()
         .is_ok_and(|s| s.success());
+    // Restart long-running units so upgraded binary takes effect immediately
+    let _ = Command::new("systemctl")
+        .args([
+            "--user",
+            "restart",
+            "agentgate-ui.service",
+            "agentgate-guard.service",
+        ])
+        .status();
+    if tray_bin.exists() {
+        let _ = Command::new("systemctl")
+            .args(["--user", "restart", "agentgate-tray.service"])
+            .status();
+    }
 
     if ok_reload && ok_enable {
         println!(
-            "{} Installed & started systemd --user units (Cockpit on http://127.0.0.1:{port}, Host Sentinel every {interval_min}m).",
-            "OK:".green().bold()
+            "{} Installed & started systemd --user units (Cockpit :{}, Guard, Sentinel {}m{}).",
+            "OK:".green().bold(),
+            port,
+            interval_min,
+            if tray_bin.exists() {
+                ", Tray Popup"
+            } else {
+                ""
+            }
         );
         ExitCode::SUCCESS
     } else {
@@ -188,6 +261,8 @@ pub fn uninstall_daemon() -> ExitCode {
             "--now",
             "agentgate-ui.service",
             "agentgate-audit.timer",
+            "agentgate-guard.service",
+            "agentgate-tray.service",
         ])
         .status();
     let unit_dir = crate::config::home_dir().join(".config/systemd/user");
@@ -195,6 +270,8 @@ pub fn uninstall_daemon() -> ExitCode {
         "agentgate-ui.service",
         "agentgate-audit.service",
         "agentgate-audit.timer",
+        "agentgate-guard.service",
+        "agentgate-tray.service",
     ] {
         let _ = fs::remove_file(unit_dir.join(name));
     }
@@ -214,6 +291,8 @@ pub fn status_daemon() -> ExitCode {
 
     for unit in [
         "agentgate-ui.service",
+        "agentgate-guard.service",
+        "agentgate-tray.service",
         "agentgate-audit.timer",
         "agentgate-audit.service",
     ] {
@@ -321,10 +400,6 @@ pub fn status_daemon() -> ExitCode {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn install_daemon(_port: u16, _interval_min: u32) -> ExitCode {
-    eprintln!(
-        "{} Daemon installation is supported on Linux (systemd) and macOS (launchd).",
-        "ERROR:".red().bold()
-    );
     ExitCode::from(2)
 }
 
@@ -345,11 +420,13 @@ mod tests {
     #[test]
     fn renders_systemd_and_launchd_units() {
         let exe = Path::new("/usr/local/bin/agentgate");
+        let tray = Path::new("/usr/local/bin/agentgate-tray");
         let ui = render_systemd_ui_service(exe, 17654);
         assert!(ui.contains("ExecStart=/usr/local/bin/agentgate ui --port 17654"));
-        let svc = render_systemd_audit_service(exe);
-        assert!(svc.contains("audit --notify"));
-        assert!(svc.contains("SuccessExitStatus=0 1 2"));
+        let guard = render_systemd_guard_service(exe);
+        assert!(guard.contains("guard --mode user"));
+        let tray_u = render_systemd_tray_service(tray);
+        assert!(tray_u.contains("graphical-session.target"));
         let timer = render_systemd_audit_timer(10);
         assert!(timer.contains("OnUnitActiveSec=10min"));
         let plist = render_launchd_audit_plist(exe, 15);

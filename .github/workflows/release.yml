@@ -35,7 +35,8 @@ jobs:
           mkdir -p "dist/${PKG}"
           cp "target/${{ matrix.target }}/release/agentgate" "dist/${PKG}/"
           cp LICENSE README.md README_CN.md "dist/${PKG}/"
-          cp -r rules "dist/${PKG}/rules"
+          cp -r rules bpf scripts "dist/${PKG}/"
+          rm -f "dist/${PKG}/bpf/"*.bpf.o
           tar -czf "dist/${PKG}.tar.gz" -C dist "${PKG}"
           rm -rf "dist/${PKG}"
       - uses: actions/upload-artifact@v4

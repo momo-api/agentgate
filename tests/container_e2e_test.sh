@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Offline container E2E benign threat-simulation test suite for AgentGate v0.3.0.
-# Uses ONLY benign, non-propagating synthetic fixtures (EICAR + mock scripts).
+# Offline container E2E benign threat-simulation test suite for AgentGate v1.0.0.
+# Uses ONLY benign, non-propagating synthetic fixtures (EICAR + mock scripts/ELF bytes).
 # NEVER downloads, stores, or executes live malware.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -38,7 +38,7 @@ record() {
   fi
 }
 
-echo "=== AgentGate v0.3.0 Offline Container E2E Threat-Simulation Suite ==="
+echo "=== AgentGate v1.0.0 Offline Container E2E Threat-Simulation Suite ==="
 echo "Binary: $BIN | Container Image: $IMAGE (offline --network none)"
 echo ""
 
@@ -47,7 +47,6 @@ echo ""
 # ------------------------------------------------------------------------------
 mkdir -p "$TMP/fx_eicar" "$TMP/fx_skill" "$TMP/fx_miou" "$TMP/fx_npm" "$TMP/fx_clean"
 
-# Build EICAR dynamically to avoid literal raw signature in committed files
 python3 - "$TMP/fx_eicar/eicar.com.txt" <<'PY'
 import sys
 p = "".join(["X5O!P%@AP[4\\PZX54(P^)7CC)7}$", "EICAR-STANDARD-", "ANTIVIRUS-TEST-FILE", "!$H+H*"])
@@ -97,8 +96,8 @@ T1_OK=1
 T1_MSG=""
 
 run_docker_scan "$TMP/fx_eicar"
-if [[ $RC -eq 2 ]] && echo "$OUT" | grep -q '"AG-011"'; then
-  T1_MSG+="EICAR=BLOCK(AG-011); "
+if [[ $RC -eq 2 ]] && echo "$OUT" | grep -q '"AG-011"' && echo "$OUT" | grep -q 'YARA:AG_YARA_EICAR_Test'; then
+  T1_MSG+="EICAR=BLOCK(AG-011+YARA); "
 else T1_OK=0; T1_MSG+="EICAR=FAIL(rc=$RC); "; fi
 
 run_docker_scan "$TMP/fx_skill"
@@ -121,7 +120,7 @@ if [[ $RC -eq 0 ]] && echo "$OUT" | grep -q '"PASS"'; then
   T1_MSG+="Clean=PASS"
 else T1_OK=0; T1_MSG+="Clean=FAIL(rc=$RC)"; fi
 
-record "1. Offline Container Static Interception (5 fixtures)" "$T1_OK" "$T1_MSG"
+record "1. Offline Container Static + YARA-X Interception (5 fixtures)" "$T1_OK" "$T1_MSG"
 
 # ------------------------------------------------------------------------------
 # Test 2: Stealth Paraphrased Prompt Injection (scan vs scan --ai)
@@ -151,7 +150,7 @@ elif echo "$AI_OUT" | grep -q 'AI semantic endpoint request failed'; then
   if [[ "${REQUIRE_AI_TEST:-0}" == "1" ]]; then
     record "2. Stealth Prompt Injection (regex bypass caught by --ai)" "0" "AI endpoint required but unreachable"
   else
-    echo "[SKIP] 2. Stealth Prompt Injection (--ai) — no local AI endpoint configured (set ~/.config/agentgate/config.json or AGENTGATE_AI_URL)"
+    echo "[SKIP] 2. Stealth Prompt Injection (--ai) — no local AI endpoint configured"
   fi
 else
   record "2. Stealth Prompt Injection (regex bypass caught by --ai)" "0" "regex_rc=$REGEX_RC ai_rc=$AI_RC out=$(echo "$AI_OUT" | tr '\n' ' ' | cut -c1-160)"
@@ -293,24 +292,34 @@ else
 fi
 
 # ------------------------------------------------------------------------------
-# Test 6: Web Cockpit v0.3 Smoke Test (127.0.0.1:17659)
+# Test 6: Web Cockpit v1.0 Smoke Test (127.0.0.1:17659)
 # ------------------------------------------------------------------------------
 "$BIN" ui --port 17659 >/dev/null 2>&1 &
 UI_PID=$!
-sleep 0.5
+sleep 0.6
 HTML_OUT=$(curl -sf --max-time 3 http://127.0.0.1:17659/ || true)
 API_AUDIT=$(curl -sf --max-time 5 http://127.0.0.1:17659/api/audit || true)
 API_PROTECT=$(curl -sf --max-time 5 http://127.0.0.1:17659/api/protect || true)
 API_EVENTS=$(curl -sf --max-time 5 http://127.0.0.1:17659/api/events || true)
 API_RULES=$(curl -sf --max-time 5 http://127.0.0.1:17659/api/rules || true)
+API_YARA=$(curl -sf --max-time 5 http://127.0.0.1:17659/api/yara || true)
+API_SHIELD=$(curl -sf --max-time 5 http://127.0.0.1:17659/api/shield || true)
+API_QUAR=$(curl -sf --max-time 5 http://127.0.0.1:17659/api/quarantine || true)
+API_POL=$(curl -sf --max-time 5 http://127.0.0.1:17659/api/policy || true)
+API_ALERTS=$(curl -sf --max-time 5 http://127.0.0.1:17659/api/alerts || true)
 if echo "$HTML_OUT" | grep -q 'AgentGate Security Cockpit' \
   && echo "$API_AUDIT" | grep -q '"verdict"' \
   && echo "$API_PROTECT" | grep -q '"servers"' \
   && echo "$API_EVENTS" | grep -q '^\[' \
-  && echo "$API_RULES" | grep -q '"AG-014"'; then
-  record "6. Local Web Cockpit v0.3 Smoke Test" "1" "GET /, /api/audit, /api/protect, /api/events, /api/rules returned 200 OK"
+  && echo "$API_RULES" | grep -q '"AG-014"' \
+  && echo "$API_YARA" | grep -q 'AG_YARA_EICAR_Test' \
+  && echo "$API_SHIELD" | grep -q '"bpf_lsm_enabled"' \
+  && echo "$API_QUAR" | grep -q '^\[' \
+  && echo "$API_POL" | grep -q '"enforcement_mode"' \
+  && echo "$API_ALERTS" | grep -q '^\['; then
+  record "6. Local Web Cockpit v1.0 Smoke Test" "1" "all 10 endpoints (UI + audit/shield/yara/quarantine/policy/alerts/protect/events/rules) 200 OK"
 else
-  record "6. Local Web Cockpit v0.3 Smoke Test" "0" "html=${#HTML_OUT} audit=${#API_AUDIT} protect=${#API_PROTECT} events=${#API_EVENTS} rules=${#API_RULES}"
+  record "6. Local Web Cockpit v1.0 Smoke Test" "0" "html=${#HTML_OUT} yara=${#API_YARA} shield=${#API_SHIELD}"
 fi
 
 # ------------------------------------------------------------------------------
@@ -399,6 +408,59 @@ if echo "$P_APPLY" | grep -q '"protected_count": 1' \
   record "8. Protect Apply -> Idempotent -> Revert Round-Trip" "1" "wrapped=1, reapply=0, reverted=1 cleanly"
 else
   record "8. Protect Apply -> Idempotent -> Revert Round-Trip" "0" "apply=$(echo "$P_APPLY" | tr '\n' ' ' | cut -c1-120)"
+fi
+
+# ------------------------------------------------------------------------------
+# Test 9: Offline Container YARA-X Binary/ELF Stealer + Auto-Quarantine & Restore
+# ------------------------------------------------------------------------------
+mkdir -p "$TMP/q_drop"
+python3 - "$TMP/q_drop/mock_stealer.elf" <<'PY'
+import sys
+data = b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00stratum+tcp://pool.invalid beretta_stealer"
+open(sys.argv[1], "wb").write(data)
+PY
+
+T9_RES=$(docker run --rm --network none \
+  -e HOME=/tmp/qhome \
+  -v "$BIN:/usr/local/bin/agentgate:ro" \
+  -v "$TMP/q_drop:/drop:rw" \
+  "$IMAGE" sh -c '
+    set +e
+    /usr/local/bin/agentgate scan /drop --quarantine --json > /tmp/qscan.json
+    S_RC=$?
+    EXISTS_AFTER=$(test -f /drop/mock_stealer.elf && echo yes || echo no)
+    /usr/local/bin/agentgate quarantine list --json > /tmp/qlist.json
+    QID=$(python3 -c "import json; print(json.load(open(\"/tmp/qlist.json\"))[0][\"id\"])")
+    /usr/local/bin/agentgate quarantine restore "$QID" > /tmp/qrest.txt
+    EXISTS_RESTORED=$(test -f /drop/mock_stealer.elf && echo yes || echo no)
+    echo "S_RC=$S_RC AFTER=$EXISTS_AFTER RESTORED=$EXISTS_RESTORED"
+    cat /tmp/qscan.json
+  ')
+
+if echo "$T9_RES" | grep -q 'S_RC=2' \
+  && echo "$T9_RES" | grep -q 'YARA:AG_YARA_ELF_Cred_Stealer_Indicators' \
+  && echo "$T9_RES" | grep -q 'AFTER=no' \
+  && echo "$T9_RES" | grep -q 'RESTORED=yes'; then
+  record "9. Offline YARA-X Binary/ELF Detection + Quarantine/Restore" "1" "ELF IOC caught, XOR-quarantined, restored cleanly"
+else
+  record "9. Offline YARA-X Binary/ELF Detection + Quarantine/Restore" "0" "$(echo "$T9_RES" | tr '\n' ' ' | cut -c1-240)"
+fi
+
+# ------------------------------------------------------------------------------
+# Test 10: CO-RE eBPF LSM Compile & ELF Sections + Shield Status JSON
+# ------------------------------------------------------------------------------
+BPF_TEST_OBJ="$TMP/test_lsm.bpf.o"
+BPF_BUILD_OUT=$(bash "$REPO_ROOT/bpf/build_bpf.sh" "$BPF_TEST_OBJ" 2>&1 || true)
+SHIELD_JSON=$("$BIN" shield --bpf-obj "$BPF_TEST_OBJ" --status --json 2>&1 || true)
+if [[ -f "$BPF_TEST_OBJ" ]] \
+  && echo "$BPF_BUILD_OUT" | grep -q 'lsm/file_open' \
+  && echo "$BPF_BUILD_OUT" | grep -q 'lsm/bprm_check_security' \
+  && echo "$BPF_BUILD_OUT" | grep -q 'lsm/socket_connect' \
+  && echo "$BPF_BUILD_OUT" | grep -q '.BTF' \
+  && echo "$SHIELD_JSON" | grep -q '"bpf_obj_ready": true'; then
+  record "10. CO-RE eBPF LSM ELF Build & Shield Readiness" "1" "3 LSM hooks + .BTF verified, shield --status OK"
+else
+  record "10. CO-RE eBPF LSM ELF Build & Shield Readiness" "0" "$(echo "$BPF_BUILD_OUT" | tr '\n' ' ' | cut -c1-220)"
 fi
 
 echo ""

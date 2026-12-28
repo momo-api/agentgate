@@ -1,12 +1,18 @@
 mod audit;
 mod config;
 mod daemon;
+mod ebpf_shield;
+mod guard;
+mod policy;
+mod proc_tree;
 mod protect;
 mod proxy;
+mod quarantine;
 mod rules;
 mod sandbox;
 mod scanner;
 mod ui;
+mod yara_engine;
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -16,7 +22,7 @@ use std::process::ExitCode;
 #[command(
     name = "agentgate",
     version,
-    about = "Local-first AI developer security gatekeeper (OWASP MCP & ASI Top 10)"
+    about = "AI-era Huorong-style local security gatekeeper (eBPF LSM, YARA-X, Quarantine, MCP Proxy, Sandbox)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -25,7 +31,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Scan a Skill, MCP server, or repository before installing
+    /// Scan a Skill, MCP server, binary, or repository (static + YAML + YARA-X + optional AI)
     Scan {
         /// Target file or directory to scan
         path: PathBuf,
@@ -35,6 +41,12 @@ enum Commands {
         /// Additional YAML rules file or directory to hot-load
         #[arg(long)]
         rules: Option<PathBuf>,
+        /// Additional YARA-X (.yar/.yara) file or directory to compile
+        #[arg(long)]
+        yara: Option<PathBuf>,
+        /// Automatically quarantine files triggering CRITICAL findings
+        #[arg(long)]
+        quarantine: bool,
         /// Enable LLM semantic audit via an OpenAI-compatible endpoint
         #[arg(long)]
         ai: bool,
@@ -122,7 +134,43 @@ enum Commands {
         #[command(subcommand)]
         action: RulesAction,
     },
-    /// Manage background Cockpit UI & periodic Host Sentinel daemon (systemd / launchd)
+    /// Manage VirusTotal YARA-X binary & script signature engine
+    Yara {
+        #[command(subcommand)]
+        action: YaraAction,
+    },
+    /// Manage XOR-neutralized Quarantine Vault
+    Quarantine {
+        #[command(subcommand)]
+        action: QuarantineAction,
+    },
+    /// Manage Huorong-style HIPS protected vault paths, trusted binaries & IP blocks
+    Policy {
+        #[command(subcommand)]
+        action: PolicyAction,
+    },
+    /// Run real-time file/execution guard (user-space inotify or root fanotify)
+    Guard {
+        /// Guard mode: 'user' (unprivileged inotify + YARA-X) or 'fanotify' (root pre-exec)
+        #[arg(long, default_value = "user")]
+        mode: String,
+    },
+    /// Check status or run CO-RE eBPF LSM kernel credential vault & egress shield
+    Shield {
+        /// Custom path to compiled agentgate_lsm.bpf.o
+        #[arg(long)]
+        bpf_obj: Option<PathBuf>,
+        /// Override HIPS enforcement mode (enforce | monitor)
+        #[arg(long)]
+        mode: Option<String>,
+        /// Show unprivileged kernel & daemon readiness status
+        #[arg(long)]
+        status: bool,
+        /// Emit machine-readable JSON status
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage background Cockpit UI, Guard, Tray & Sentinel daemon (systemd / launchd)
     Daemon {
         #[command(subcommand)]
         action: DaemonAction,
@@ -139,27 +187,70 @@ enum Commands {
 enum RulesAction {
     /// List all active built-in and custom YAML rules
     List {
-        /// Emit machine-readable JSON list
         #[arg(long)]
         json: bool,
     },
     /// Validate a YAML rule file or directory
-    Validate {
-        /// Path to YAML file or directory
-        path: PathBuf,
-    },
+    Validate { path: PathBuf },
     /// Create ~/.config/agentgate/rules/ with a sample custom YAML rule file
     Init,
 }
 
 #[derive(Subcommand)]
+enum YaraAction {
+    /// List compiled YARA-X signatures
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate a .yar/.yara file or directory
+    Validate { path: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum QuarantineAction {
+    /// List quarantined items
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manually quarantine a suspicious file
+    Add {
+        path: PathBuf,
+        #[arg(long, default_value = "MANUAL")]
+        rule_id: String,
+        #[arg(long, default_value = "Manually quarantined")]
+        reason: String,
+    },
+    /// Restore a quarantined file to its original path
+    Restore { id: String },
+    /// Securely delete a quarantined item from the vault
+    Delete { id: String },
+}
+
+#[derive(Subcommand)]
+enum PolicyAction {
+    /// Show current HIPS policy
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Allowlist a binary name in trusted_binaries
+    TrustBin { binary: String },
+    /// Add an IPv4 address to kernel eBPF BLOCKED_IPV4 denylist
+    BlockIp { ip: String },
+    /// Switch enforcement mode (enforce | monitor)
+    Mode { mode: String },
+    /// Reset policy to defaults
+    Reset,
+}
+
+#[derive(Subcommand)]
 enum DaemonAction {
-    /// Install and start Cockpit UI + periodic Host Sentinel audit timer
+    /// Install and start Cockpit UI, Guard, Tray Popup & periodic Host Sentinel timer
     Install {
-        /// Local Cockpit UI port
         #[arg(long, default_value_t = 17654)]
         port: u16,
-        /// Audit interval in minutes
         #[arg(long, default_value_t = 10)]
         interval_min: u32,
     },
@@ -176,6 +267,8 @@ fn main() -> ExitCode {
             path,
             json,
             rules,
+            yara,
+            quarantine,
             ai,
             ai_url,
             ai_model,
@@ -186,7 +279,14 @@ fn main() -> ExitCode {
             } else {
                 None
             };
-            scanner::run_scan(&path, json, ai_cfg.as_ref(), rules.as_deref())
+            scanner::run_scan(
+                &path,
+                json,
+                ai_cfg.as_ref(),
+                rules.as_deref(),
+                yara.as_deref(),
+                quarantine,
+            )
         }
         Commands::Audit {
             save_baseline,
@@ -220,6 +320,40 @@ fn main() -> ExitCode {
             RulesAction::Validate { path } => rules::run_rules_validate(&path),
             RulesAction::Init => rules::run_rules_init(),
         },
+        Commands::Yara { action } => match action {
+            YaraAction::List { json } => yara_engine::run_yara_list(json),
+            YaraAction::Validate { path } => yara_engine::run_yara_validate(&path),
+        },
+        Commands::Quarantine { action } => match action {
+            QuarantineAction::List { json } => quarantine::run_quarantine_list(json),
+            QuarantineAction::Add {
+                path,
+                rule_id,
+                reason,
+            } => quarantine::run_quarantine_add(&path, &rule_id, &reason),
+            QuarantineAction::Restore { id } => quarantine::run_quarantine_restore(&id),
+            QuarantineAction::Delete { id } => quarantine::run_quarantine_delete(&id),
+        },
+        Commands::Policy { action } => match action {
+            PolicyAction::Show { json } => policy::run_policy_show(json),
+            PolicyAction::TrustBin { binary } => policy::run_policy_trust(&binary),
+            PolicyAction::BlockIp { ip } => policy::run_policy_block_ip(&ip),
+            PolicyAction::Mode { mode } => policy::run_policy_mode(&mode),
+            PolicyAction::Reset => policy::run_policy_reset(),
+        },
+        Commands::Guard { mode } => guard::run_guard(&mode),
+        Commands::Shield {
+            bpf_obj,
+            mode,
+            status,
+            json,
+        } => {
+            if status || json {
+                ebpf_shield::print_shield_status(bpf_obj.as_deref(), json)
+            } else {
+                ebpf_shield::run_shield_daemon(bpf_obj.as_deref(), mode.as_deref())
+            }
+        }
         Commands::Daemon { action } => match action {
             DaemonAction::Install { port, interval_min } => {
                 daemon::install_daemon(port, interval_min)

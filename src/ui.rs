@@ -1,4 +1,7 @@
-use crate::{audit, config, protect, rules, scanner};
+use crate::{
+    audit, config, ebpf_shield, guard, policy, protect, quarantine, rules, scanner, yara_engine,
+};
+use chrono::Utc;
 use serde_json::Value;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -11,36 +14,38 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AgentGate Security Cockpit v0.3</title>
+<title>AgentGate Security Cockpit v1.0</title>
 <style>
   :root{--bg:#0a0f16;--card:#121a24;--sub:#0d141d;--border:#233142;--text:#e8eef6;--muted:#8ba0b8;--ok:#22c55e;--info:#38bdf8;--warn:#f59e0b;--alert:#ef4444;--accent:#3b82f6}
   *{box-sizing:border-box}
   body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
-  .wrap{max-width:1100px;margin:0 auto;padding:24px}
+  .wrap{max-width:1160px;margin:0 auto;padding:24px}
   header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:20px}
   h1{font-size:21px;margin:0;display:flex;align-items:center;gap:10px;letter-spacing:-.2px}
-  .ver{font-size:11px;color:var(--muted);background:#1b2635;padding:2px 8px;border-radius:6px;border:1px solid var(--border)}
-  .badge{padding:3px 10px;border-radius:999px;font-weight:700;font-size:11px;letter-spacing:.4px;display:inline-block}
-  .PASS,.OK,.PROTECTED{background:#14532d;color:#86efac}
-  .INFO,.REMOTE{background:#0c4a6e;color:#7dd3fc}
-  .WARN,.UNPROTECTED,.HIGH{background:#78350f;color:#fde68a}
-  .ALERT,.BLOCK,.CRITICAL{background:#7f1d1d;color:#fca5a5}
-  .MEDIUM{background:#3f3f46;color:#e4e4e7}
-  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:16px}
+  .ver{font-size:11px;color:#93c5fd;background:#172554;padding:2px 8px;border-radius:6px;border:1px solid #1d4ed8}
+  .badge{padding:3px 10px;border-radius:999px;font-weight:700;font-size:11px;letter-spacing:.3px;display:inline-block;white-space:nowrap}
+  .PASS,.OK,.PROTECTED,.USER_GUARD_ACTIVE,.KERNEL_ENFORCING,.READY_TO_ENABLE{background:#14532d;color:#86efac}
+  .INFO,.REMOTE,.STANDBY{background:#0c4a6e;color:#7dd3fc}
+  .WARN,.UNPROTECTED,.HIGH,.RESTORED{background:#78350f;color:#fde68a}
+  .ALERT,.BLOCK,.CRITICAL,.QUARANTINED{background:#7f1d1d;color:#fca5a5}
+  .MEDIUM,.DELETED{background:#3f3f46;color:#e4e4e7}
+  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:16px}
   .kpi{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:14px 16px}
   .kpi-label{font-size:12px;color:var(--muted);margin-bottom:4px}
-  .kpi-val{font-size:24px;font-weight:700;letter-spacing:-.4px}
+  .kpi-val{font-size:22px;font-weight:700;letter-spacing:-.4px}
   .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:16px;margin-bottom:16px}
   .card-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:12px;flex-wrap:wrap}
-  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(265px,1fr));gap:12px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(255px,1fr));gap:12px}
   .check{background:var(--sub);border:1px solid var(--border);border-radius:10px;padding:12px}
   .check-top{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-weight:600}
   .muted{color:var(--muted);font-size:12px;word-break:break-word}
   button{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:7px 13px;font-weight:600;cursor:pointer;font-size:13px}
   button.sec{background:#1b2635;border:1px solid var(--border);color:var(--text)}
+  button.danger{background:#991b1b;color:#fee2e2}
+  button.sm{padding:4px 9px;font-size:12px;border-radius:6px}
   button:hover{filter:brightness(1.1)}
   .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-  input[type=text]{flex:1;min-width:240px;background:var(--sub);border:1px solid var(--border);color:var(--text);padding:8px 12px;border-radius:8px}
+  input[type=text]{flex:1;min-width:220px;background:var(--sub);border:1px solid var(--border);color:var(--text);padding:8px 12px;border-radius:8px}
   label.chk{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);cursor:pointer;user-select:none}
   .finding{border-left:3px solid var(--alert);padding:8px 12px;margin:8px 0;background:var(--sub);border-radius:0 8px 8px 0}
   .finding.MEDIUM{border-left-color:var(--warn)}
@@ -51,14 +56,16 @@ const INDEX_HTML: &str = r#"<!doctype html>
   details summary{cursor:pointer;font-weight:600;list-style:none}
   details summary::-webkit-details-marker{display:none}
   .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px}
+  .pill{display:inline-block;padding:2px 8px;margin:2px;border-radius:6px;background:var(--sub);border:1px solid var(--border);font-size:12px}
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
-    <h1>AgentGate Security Cockpit <span class="ver">v0.3.0</span> <span id="verdict" class="badge">...</span></h1>
+    <h1>AgentGate Security Cockpit <span class="ver">v1.0.0</span> <span id="verdict" class="badge">...</span></h1>
     <div class="row">
       <button class="sec" onclick="toggleLang()" id="langBtn">中文</button>
+      <button class="sec" onclick="simulatePopup()" data-i18n="testPopup">Test Popup</button>
       <button class="sec" onclick="refreshAll()" data-i18n="reAudit">Re-Audit</button>
       <button onclick="runAudit(true)" data-i18n="saveBaseline">Save Baseline</button>
     </div>
@@ -66,9 +73,21 @@ const INDEX_HTML: &str = r#"<!doctype html>
 
   <div class="kpis">
     <div class="kpi"><div class="kpi-label" data-i18n="kpiVerdict">Host Verdict</div><div class="kpi-val" id="kpiVerdict">...</div></div>
-    <div class="kpi"><div class="kpi-label" data-i18n="kpiRules">Active Rules</div><div class="kpi-val" id="kpiRules">0</div></div>
+    <div class="kpi"><div class="kpi-label" data-i18n="kpiRules">Rules + YARA-X</div><div class="kpi-val" id="kpiRules">0</div></div>
     <div class="kpi"><div class="kpi-label" data-i18n="kpiMcp">Protected MCPs</div><div class="kpi-val" id="kpiMcp">0 / 0</div></div>
-    <div class="kpi"><div class="kpi-label" data-i18n="kpiEvents">Blocked / Alerts</div><div class="kpi-val" id="kpiEvents">0</div></div>
+    <div class="kpi"><div class="kpi-label" data-i18n="kpiQuar">Quarantine Vault</div><div class="kpi-val" id="kpiQuar">0</div></div>
+    <div class="kpi"><div class="kpi-label" data-i18n="kpiShield">Real-Time Shield</div><div class="kpi-val" style="font-size:16px;padding-top:6px" id="kpiShield">...</div></div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <strong data-i18n="shieldTitle">Kernel & Real-Time Shield (L0 · eBPF LSM / inotify / YARA-X)</strong>
+      <div class="row">
+        <button class="sec sm" onclick="toggleMode()" id="modeBtn">Mode: enforce</button>
+        <button class="sec sm" onclick="toggleAutoQ()" id="autoQBtn">Auto-Quarantine: ON</button>
+      </div>
+    </div>
+    <div id="shieldGrid" class="grid"></div>
   </div>
 
   <div class="card">
@@ -81,14 +100,34 @@ const INDEX_HTML: &str = r#"<!doctype html>
 
   <div class="card">
     <div class="card-head">
-      <strong data-i18n="scanTitle">Pre-Install Gate Scanner (L1)</strong>
+      <strong data-i18n="scanTitle">Pre-Install Gate Scanner (L1 · Static + YARA-X + AI)</strong>
     </div>
     <div class="row">
       <input id="scanPath" type="text" placeholder="/path/to/skill-or-mcp-repo" />
+      <label class="chk"><input id="scanQ" type="checkbox" /> <span data-i18n="quarToggle">Auto-Quarantine</span></label>
       <label class="chk"><input id="scanAi" type="checkbox" /> <span data-i18n="aiToggle">AI Semantic Audit</span></label>
       <button onclick="runScan()" data-i18n="scanBtn">Scan Path</button>
     </div>
     <div id="scanOut" style="margin-top:12px"></div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <strong data-i18n="quarTitle">Quarantine Vault (XOR-Neutralized)</strong>
+      <button class="sec sm" onclick="loadQuarantine()" data-i18n="refreshBtn">Refresh</button>
+    </div>
+    <div id="quarList" class="muted">No quarantined items.</div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <strong data-i18n="policyTitle">HIPS Protected Vault Paths & Trusted Binaries</strong>
+      <div class="row">
+        <input id="trustBinInput" type="text" placeholder="binary name (e.g. my-tool)" style="min-width:180px;padding:5px 10px" />
+        <button class="sec sm" onclick="addTrustBin()" data-i18n="trustBtn">Trust Binary</button>
+      </div>
+    </div>
+    <div id="policyBox" class="muted"></div>
   </div>
 
   <div class="card">
@@ -106,18 +145,18 @@ const INDEX_HTML: &str = r#"<!doctype html>
 
   <div class="card">
     <div class="card-head">
-      <strong data-i18n="eventsTitle">Interception Timeline (L2 / L4)</strong>
-      <button class="sec" onclick="loadEvents()" data-i18n="refreshBtn">Refresh</button>
+      <strong data-i18n="eventsTitle">Interception Timeline (L0 / L2 / L4)</strong>
+      <button class="sec sm" onclick="loadEvents()" data-i18n="refreshBtn">Refresh</button>
     </div>
     <div id="eventList" class="muted">No events recorded yet.</div>
   </div>
 
   <div class="card">
     <details id="rulesDetails">
-      <summary><span data-i18n="rulesTitle">Active Threat Rules</span> <span id="rulesBadge" class="muted"></span></summary>
+      <summary><span data-i18n="rulesTitle">Active Rules & YARA-X Signatures</span> <span id="rulesBadge" class="muted"></span></summary>
       <div style="overflow:auto;margin-top:12px">
         <table>
-          <thead><tr><th>ID</th><th>OWASP</th><th data-i18n="thSev">Severity</th><th data-i18n="thSrc">Source</th><th data-i18n="thDesc">Description</th></tr></thead>
+          <thead><tr><th>ID / Name</th><th>OWASP</th><th data-i18n="thSev">Severity</th><th data-i18n="thSrc">Source</th><th data-i18n="thDesc">Description</th></tr></thead>
           <tbody id="rulesRows"></tbody>
         </table>
       </div>
@@ -127,29 +166,40 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <script>
 const I18N = {
   en: {
-    reAudit: 'Re-Audit', saveBaseline: 'Save Baseline',
-    kpiVerdict: 'Host Verdict', kpiRules: 'Active Rules', kpiMcp: 'Protected MCPs', kpiEvents: 'Blocked / Alerts',
-    hostTitle: 'Host Sentinel (L4)', scanTitle: 'Pre-Install Gate Scanner (L1)',
-    aiToggle: 'AI Semantic Audit', scanBtn: 'Scan Path',
+    reAudit: 'Re-Audit', saveBaseline: 'Save Baseline', testPopup: 'Test Popup',
+    kpiVerdict: 'Host Verdict', kpiRules: 'Rules + YARA-X', kpiMcp: 'Protected MCPs',
+    kpiQuar: 'Quarantine Vault', kpiShield: 'Real-Time Shield',
+    shieldTitle: 'Kernel & Real-Time Shield (L0 · eBPF LSM / inotify / YARA-X)',
+    hostTitle: 'Host Sentinel (L4)', scanTitle: 'Pre-Install Gate Scanner (L1 · Static + YARA-X + AI)',
+    quarToggle: 'Auto-Quarantine', aiToggle: 'AI Semantic Audit', scanBtn: 'Scan Path',
+    quarTitle: 'Quarantine Vault (XOR-Neutralized)',
+    policyTitle: 'HIPS Protected Vault Paths & Trusted Binaries', trustBtn: 'Trust Binary',
     mcpTitle: 'MCP Protection Matrix (L2)', thClient: 'Client', thServer: 'Server',
     thTransport: 'Transport', thStatus: 'Status', thCmd: 'Command / URL',
-    eventsTitle: 'Interception Timeline (L2 / L4)', refreshBtn: 'Refresh',
-    rulesTitle: 'Active Threat Rules', thSev: 'Severity', thSrc: 'Source', thDesc: 'Description',
-    noEvents: 'No events recorded yet.', enterPath: 'Enter a local directory or file path.', scanning: 'Scanning...'
+    eventsTitle: 'Interception Timeline (L0 / L2 / L4)', refreshBtn: 'Refresh',
+    rulesTitle: 'Active Rules & YARA-X Signatures', thSev: 'Severity', thSrc: 'Source', thDesc: 'Description',
+    noEvents: 'No events recorded yet.', noQuar: 'Quarantine vault is empty.',
+    enterPath: 'Enter a local directory or file path.', scanning: 'Scanning...'
   },
   zh: {
-    reAudit: '重新巡检', saveBaseline: '更新基线',
-    kpiVerdict: '宿主机状态', kpiRules: '生效规则数', kpiMcp: '已保护 MCP', kpiEvents: '拦截 / 告警',
-    hostTitle: '宿主机哨兵 (L4)', scanTitle: '安装前安全扫描 (L1)',
-    aiToggle: 'AI 语义深审', scanBtn: '开始扫描',
+    reAudit: '重新巡检', saveBaseline: '更新基线', testPopup: '演练弹窗',
+    kpiVerdict: '宿主机状态', kpiRules: '规则 + YARA-X', kpiMcp: '已保护 MCP',
+    kpiQuar: '隔离区文件', kpiShield: '实时主防状态',
+    shieldTitle: '内核与实时主防 (L0 · eBPF LSM / inotify / YARA-X)',
+    hostTitle: '宿主机哨兵 (L4)', scanTitle: '安装前安全扫描 (L1 · 规则 + YARA-X + AI)',
+    quarToggle: '命中自动隔离', aiToggle: 'AI 语义深审', scanBtn: '开始扫描',
+    quarTitle: '安全隔离区（已异或中和，不可执行）',
+    policyTitle: 'HIPS 受保护凭据保险箱与受信任程序白名单', trustBtn: '加入白名单',
     mcpTitle: 'MCP 防护矩阵 (L2)', thClient: '客户端', thServer: '服务名',
     thTransport: '传输协议', thStatus: '防护状态', thCmd: '启动命令 / 地址',
-    eventsTitle: '实时拦截时间线 (L2 / L4)', refreshBtn: '刷新',
-    rulesTitle: '生效规则库（内置 + YAML 热加载）', thSev: '等级', thSrc: '来源', thDesc: '规则说明',
-    noEvents: '暂无拦截或审计事件记录。', enterPath: '请输入本地目录或文件路径。', scanning: '正在扫描...'
+    eventsTitle: '实时拦截时间线 (L0 / L2 / L4)', refreshBtn: '刷新',
+    rulesTitle: '生效规则库（正则 + YAML + YARA-X 二进制特征）', thSev: '等级', thSrc: '来源', thDesc: '规则说明',
+    noEvents: '暂无拦截或审计事件记录。', noQuar: '隔离区当前为空。',
+    enterPath: '请输入本地目录或文件路径。', scanning: '正在扫描...'
   }
 };
 let lang = localStorage.getItem('ag_lang') || 'en';
+let curPolicy = { enforcement_mode: 'enforce', auto_quarantine: true };
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function applyLang() {
   const dict = I18N[lang] || I18N.en;
@@ -160,6 +210,22 @@ function applyLang() {
   document.getElementById('langBtn').textContent = lang === 'en' ? '中文' : 'EN';
 }
 function toggleLang() { lang = lang === 'en' ? 'zh' : 'en'; localStorage.setItem('ag_lang', lang); applyLang(); }
+
+async function loadShield() {
+  const st = await (await fetch('/api/shield')).json();
+  document.getElementById('kpiShield').innerHTML = `<span class="badge ${esc(st.active_summary)}">${esc(st.active_summary)}</span>`;
+  const items = [
+    ['Linux BPF LSM', st.bpf_lsm_enabled ? 'OK' : 'INFO', `Kernel ${st.kernel}`],
+    ['BTF vmlinux', st.btf_present ? 'OK' : 'INFO', st.btf_present ? 'CO-RE ready' : 'Not present'],
+    ['eBPF Object', st.bpf_obj_ready ? 'OK' : 'INFO', st.bpf_obj_path],
+    ['Kernel Shield', st.shield_service_active ? 'OK' : 'INFO', st.shield_service_active ? 'agentgate-shield active' : 'Run sudo bash scripts/enable-kernel-shield.sh'],
+    ['Live File Guard', st.guard_service_active ? 'OK' : 'WARN', st.guard_service_active ? 'inotify + YARA-X active' : 'agentgate-guard inactive'],
+    ['Desktop Tray', st.tray_service_active ? 'OK' : 'INFO', st.tray_service_active ? 'Top-bar popup ready' : 'Not running']
+  ];
+  document.getElementById('shieldGrid').innerHTML = items.map(([k,b,d]) =>
+    `<div class="check"><div class="check-top"><span>${esc(k)}</span><span class="badge ${esc(b)}">${esc(b)}</span></div><div class="muted">${esc(d)}</div></div>`
+  ).join('');
+}
 
 async function runAudit(save) {
   const res = await fetch(save ? '/api/baseline' : '/api/audit', { method: save ? 'POST' : 'GET' });
@@ -173,9 +239,55 @@ async function runAudit(save) {
   ).join('');
 }
 
+async function loadQuarantine() {
+  const items = await (await fetch('/api/quarantine')).json();
+  const active = items.filter(x => x.status === 'QUARANTINED').length;
+  document.getElementById('kpiQuar').textContent = String(active);
+  const el = document.getElementById('quarList');
+  if (!items.length) { el.textContent = (I18N[lang] || I18N.en).noQuar; return; }
+  el.innerHTML = '<table><thead><tr><th>Status</th><th>Rule</th><th>Original Path</th><th>Size</th><th>Actions</th></tr></thead><tbody>' +
+    items.map(it => {
+      const acts = it.status === 'QUARANTINED'
+        ? `<button class="sec sm" onclick="qRestore('${esc(it.id)}')">Restore</button> <button class="danger sm" onclick="qDelete('${esc(it.id)}')">Delete</button>`
+        : '-';
+      return `<tr><td><span class="badge ${esc(it.status)}">${esc(it.status)}</span></td><td class="mono">${esc(it.rule_id)}</td><td class="mono">${esc(it.original_path)}</td><td>${it.size_bytes} B</td><td>${acts}</td></tr>`;
+    }).join('') + '</tbody></table>';
+}
+async function qRestore(id) { await fetch('/api/quarantine/restore', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id}) }); loadQuarantine(); loadEvents(); }
+async function qDelete(id) { await fetch('/api/quarantine/delete', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id}) }); loadQuarantine(); }
+
+async function loadPolicy() {
+  curPolicy = await (await fetch('/api/policy')).json();
+  document.getElementById('modeBtn').textContent = `Mode: ${curPolicy.enforcement_mode}`;
+  document.getElementById('autoQBtn').textContent = `Auto-Quarantine: ${curPolicy.auto_quarantine ? 'ON' : 'OFF'}`;
+  const pp = (curPolicy.protected_paths || []).map(p => `<span class="pill mono">${esc(p)}</span>`).join('');
+  const tb = (curPolicy.trusted_binaries || []).map(b => `<span class="pill mono">${esc(b)}</span>`).join('');
+  document.getElementById('policyBox').innerHTML =
+    `<div style="margin-bottom:8px"><strong>Protected Vaults:</strong> ${pp}</div><div><strong>Trusted Binaries:</strong> ${tb}</div>`;
+}
+async function toggleMode() {
+  const next = curPolicy.enforcement_mode === 'enforce' ? 'monitor' : 'enforce';
+  await fetch('/api/policy', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({enforcement_mode:next}) });
+  loadPolicy(); loadShield();
+}
+async function toggleAutoQ() {
+  await fetch('/api/policy', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({auto_quarantine:!curPolicy.auto_quarantine}) });
+  loadPolicy(); loadShield();
+}
+async function addTrustBin() {
+  const bin = document.getElementById('trustBinInput').value.trim();
+  if (!bin) return;
+  await fetch('/api/policy/trust', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({binary:bin}) });
+  document.getElementById('trustBinInput').value = '';
+  loadPolicy();
+}
+async function simulatePopup() {
+  await fetch('/api/alerts/simulate', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' });
+  loadEvents();
+}
+
 async function loadProtect() {
-  const res = await fetch('/api/protect');
-  const data = await res.json();
+  const data = await (await fetch('/api/protect')).json();
   const totalStdio = (data.protected_count || 0) + (data.unprotected_count || 0);
   document.getElementById('kpiMcp').textContent = `${data.protected_count || 0} / ${totalStdio}`;
   document.getElementById('mcpMeta').textContent = `Protected: ${data.protected_count} · Unprotected: ${data.unprotected_count} · Remote: ${data.remote_count}`;
@@ -185,13 +297,10 @@ async function loadProtect() {
 }
 
 async function loadEvents() {
-  const res = await fetch('/api/events');
-  const events = await res.json();
-  const blocked = events.filter(e => e.severity === 'CRITICAL' || e.severity === 'HIGH').length;
-  document.getElementById('kpiEvents').textContent = String(blocked);
+  const events = await (await fetch('/api/events')).json();
   const el = document.getElementById('eventList');
   if (!events.length) { el.textContent = (I18N[lang] || I18N.en).noEvents; return; }
-  el.innerHTML = '<table><thead><tr><th>Time</th><th>Severity</th><th>Event</th><th>Server / Tool</th><th>Detail</th></tr></thead><tbody>' +
+  el.innerHTML = '<table><thead><tr><th>Time</th><th>Severity</th><th>Event</th><th>Source / Target</th><th>Detail</th></tr></thead><tbody>' +
     events.map(ev => {
       const sev = ev.severity || 'INFO';
       const target = [ev.server, ev.tool].filter(Boolean).join(' / ');
@@ -201,36 +310,43 @@ async function loadEvents() {
 }
 
 async function loadRules() {
-  const res = await fetch('/api/rules');
-  const list = await res.json();
-  document.getElementById('kpiRules').textContent = String(list.length);
-  document.getElementById('rulesBadge').textContent = `(${list.length})`;
-  document.getElementById('rulesRows').innerHTML = list.map(r =>
-    `<tr><td class="mono">${esc(r.id)}</td><td class="mono muted">${esc(r.owasp)}</td><td><span class="badge ${esc(r.severity)}">${esc(r.severity)}</span></td><td class="mono muted">${esc(r.source)}</td><td>${esc(r.title)}</td></tr>`
-  ).join('');
+  const [staticRules, yaraRules] = await Promise.all([
+    fetch('/api/rules').then(r => r.json()),
+    fetch('/api/yara').then(r => r.json())
+  ]);
+  const total = staticRules.length + yaraRules.length;
+  document.getElementById('kpiRules').textContent = `${staticRules.length} + ${yaraRules.length}`;
+  document.getElementById('rulesBadge').textContent = `(${total})`;
+  const rows = [
+    ...staticRules.map(r => `<tr><td class="mono">${esc(r.id)}</td><td class="mono muted">${esc(r.owasp)}</td><td><span class="badge ${esc(r.severity)}">${esc(r.severity)}</span></td><td class="mono muted">${esc(r.source)}</td><td>${esc(r.title)}</td></tr>`),
+    ...yaraRules.map(y => `<tr><td class="mono">YARA:${esc(y.name)}</td><td class="mono muted">${esc(y.owasp)}</td><td><span class="badge ${esc(y.severity)}">${esc(y.severity)}</span></td><td class="mono muted">yara:${esc(y.source)}</td><td>${esc(y.description)}</td></tr>`)
+  ];
+  document.getElementById('rulesRows').innerHTML = rows.join('');
 }
 
 async function runScan() {
   const dict = I18N[lang] || I18N.en;
   const path = document.getElementById('scanPath').value.trim();
   const ai = document.getElementById('scanAi').checked;
+  const quarantine = document.getElementById('scanQ').checked;
   const out = document.getElementById('scanOut');
   if (!path) { out.innerHTML = `<div class="muted">${esc(dict.enterPath)}</div>`; return; }
   out.innerHTML = `<div class="muted">${esc(dict.scanning)}</div>`;
-  const res = await fetch('/api/scan', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({path, ai}) });
+  const res = await fetch('/api/scan', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({path, ai, quarantine}) });
   const data = await res.json();
   if (!res.ok) { out.innerHTML = `<div class="finding">${esc(data.error||'Scan failed')}</div>`; return; }
-  const doms = Object.keys(data.external_domains||{}).slice(0,20);
   const aiTag = data.ai_verdict ? ` · AI: ${esc(data.ai_verdict)}` : '';
+  const qTag = (data.quarantined_files||[]).length ? ` · Quarantined: ${data.quarantined_files.length}` : '';
   out.innerHTML = `<div class="row" style="margin-bottom:8px">
     <span class="badge ${esc(data.verdict)}">${esc(data.verdict)}</span>
-    <span class="muted">${data.files_scanned} files · ${data.rules_loaded} rules · ${(data.findings||[]).length} finding(s)${aiTag}</span>
+    <span class="muted">${data.files_scanned} files · ${data.rules_loaded} rules + ${data.yara_rules_loaded} YARA · ${(data.findings||[]).length} finding(s)${aiTag}${qTag}</span>
   </div>` + (data.findings||[]).map(f =>
     `<div class="finding ${esc(f.severity)}"><strong>[${esc(f.severity)}] ${esc(f.rule_id)} (${esc(f.owasp)})</strong> ${esc(f.file)}:${f.line}<div>${esc(f.title)}</div><pre>${esc(f.snippet)}</pre></div>`
-  ).join('') + (doms.length ? `<div class="muted" style="margin-top:8px"><strong>Domains:</strong> ${doms.map(esc).join(', ')}</div>` : '');
+  ).join('');
+  if (quarantine) { loadQuarantine(); loadEvents(); }
 }
 
-function refreshAll() { runAudit(false); loadProtect(); loadEvents(); loadRules(); }
+function refreshAll() { loadShield(); runAudit(false); loadProtect(); loadQuarantine(); loadPolicy(); loadEvents(); loadRules(); }
 applyLang();
 refreshAll();
 </script>
@@ -270,6 +386,10 @@ fn read_recent_events(limit: usize) -> Vec<Value> {
         .collect();
     events.shrink_to_fit();
     events
+}
+
+fn json_ok(stream: &mut TcpStream, body: &str) {
+    write_response(stream, "200 OK", "application/json", body);
 }
 
 fn handle_client(mut stream: TcpStream) {
@@ -318,6 +438,7 @@ fn handle_client(mut stream: TcpStream) {
         return;
     }
 
+    let home = config::home_dir();
     match (method, path) {
         ("GET", "/") => write_response(
             &mut stream,
@@ -326,36 +447,181 @@ fn handle_client(mut stream: TcpStream) {
             INDEX_HTML,
         ),
         ("GET", "/api/audit") => {
-            let report = audit::collect_audit(false);
-            let json = serde_json::to_string(&report).unwrap_or_else(|_| "{}".into());
-            write_response(&mut stream, "200 OK", "application/json", &json);
+            json_ok(
+                &mut stream,
+                &serde_json::to_string(&audit::collect_audit(false))
+                    .unwrap_or_else(|_| "{}".into()),
+            );
         }
         ("POST", "/api/baseline") => {
-            let report = audit::collect_audit(true);
-            let json = serde_json::to_string(&report).unwrap_or_else(|_| "{}".into());
-            write_response(&mut stream, "200 OK", "application/json", &json);
+            json_ok(
+                &mut stream,
+                &serde_json::to_string(&audit::collect_audit(true)).unwrap_or_else(|_| "{}".into()),
+            );
+        }
+        ("GET", "/api/shield") => {
+            json_ok(
+                &mut stream,
+                &serde_json::to_string(&ebpf_shield::collect_shield_status(None))
+                    .unwrap_or_else(|_| "{}".into()),
+            );
         }
         ("GET", "/api/protect") => {
-            let report = protect::collect_protect_status(&config::home_dir());
-            let json = serde_json::to_string(&report).unwrap_or_else(|_| "{}".into());
-            write_response(&mut stream, "200 OK", "application/json", &json);
+            json_ok(
+                &mut stream,
+                &serde_json::to_string(&protect::collect_protect_status(&home))
+                    .unwrap_or_else(|_| "{}".into()),
+            );
+        }
+        ("GET", "/api/quarantine") => {
+            json_ok(
+                &mut stream,
+                &serde_json::to_string(&quarantine::list_quarantine(&home))
+                    .unwrap_or_else(|_| "[]".into()),
+            );
+        }
+        ("POST", "/api/quarantine/restore") => {
+            let id = serde_json::from_slice::<Value>(&body_buf)
+                .ok()
+                .and_then(|v| v.get("id").and_then(|s| s.as_str()).map(String::from))
+                .unwrap_or_default();
+            match quarantine::restore_entry(&home, &id) {
+                Ok(e) => json_ok(
+                    &mut stream,
+                    &serde_json::to_string(&e).unwrap_or_else(|_| "{}".into()),
+                ),
+                Err(e) => write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    &serde_json::json!({"error": e}).to_string(),
+                ),
+            }
+        }
+        ("POST", "/api/quarantine/delete") => {
+            let id = serde_json::from_slice::<Value>(&body_buf)
+                .ok()
+                .and_then(|v| v.get("id").and_then(|s| s.as_str()).map(String::from))
+                .unwrap_or_default();
+            match quarantine::delete_entry(&home, &id) {
+                Ok(e) => json_ok(
+                    &mut stream,
+                    &serde_json::to_string(&e).unwrap_or_else(|_| "{}".into()),
+                ),
+                Err(e) => write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    &serde_json::json!({"error": e}).to_string(),
+                ),
+            }
+        }
+        ("GET", "/api/policy") => {
+            json_ok(
+                &mut stream,
+                &serde_json::to_string(&policy::load_policy(&home)).unwrap_or_else(|_| "{}".into()),
+            );
+        }
+        ("POST", "/api/policy") => {
+            let mut pol = policy::load_policy(&home);
+            if let Ok(v) = serde_json::from_slice::<Value>(&body_buf) {
+                if let Some(m) = v.get("enforcement_mode").and_then(|x| x.as_str())
+                    && (m == "enforce" || m == "monitor")
+                {
+                    pol.enforcement_mode = m.to_string();
+                }
+                if let Some(aq) = v.get("auto_quarantine").and_then(|x| x.as_bool()) {
+                    pol.auto_quarantine = aq;
+                }
+            }
+            let _ = policy::save_policy(&home, &pol);
+            json_ok(
+                &mut stream,
+                &serde_json::to_string(&pol).unwrap_or_else(|_| "{}".into()),
+            );
+        }
+        ("POST", "/api/policy/trust") => {
+            let bin = serde_json::from_slice::<Value>(&body_buf)
+                .ok()
+                .and_then(|v| v.get("binary").and_then(|s| s.as_str()).map(String::from))
+                .unwrap_or_default();
+            match policy::trust_binary(&home, &bin) {
+                Ok(p) => json_ok(
+                    &mut stream,
+                    &serde_json::to_string(&p).unwrap_or_else(|_| "{}".into()),
+                ),
+                Err(e) => write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    &serde_json::json!({"error": e}).to_string(),
+                ),
+            }
+        }
+        ("GET", "/api/alerts") => {
+            json_ok(
+                &mut stream,
+                &serde_json::to_string(&guard::load_alerts(&home)).unwrap_or_else(|_| "[]".into()),
+            );
+        }
+        ("POST", "/api/alerts/ack") => {
+            let id = serde_json::from_slice::<Value>(&body_buf)
+                .ok()
+                .and_then(|v| v.get("id").and_then(|s| s.as_str()).map(String::from))
+                .unwrap_or_default();
+            let ok = guard::ack_alert(&home, &id);
+            json_ok(&mut stream, &serde_json::json!({"ok": ok}).to_string());
+        }
+        ("POST", "/api/alerts/simulate") => {
+            let alert = guard::PendingAlert {
+                id: format!("sim_{}", Utc::now().format("%Y%m%d%H%M%S%3f")),
+                ts: Utc::now().to_rfc3339(),
+                severity: "CRITICAL".to_string(),
+                source: "simulate".to_string(),
+                rule_id: "EBPF-VAULT-SIM".to_string(),
+                title: "Simulated unauthorized read of ~/.ssh/id_ed25519 (benign drill)"
+                    .to_string(),
+                target: "~/.ssh/id_ed25519".to_string(),
+                pid: Some(std::process::id()),
+                process_tree: Some("claude(1024) -> node(2048) -> sim_mcp(2099)".to_string()),
+                quarantine_id: None,
+                binary_name: Some("sim_mcp".to_string()),
+                acked: false,
+            };
+            guard::push_alert(&home, alert.clone());
+            json_ok(
+                &mut stream,
+                &serde_json::to_string(&alert).unwrap_or_else(|_| "{}".into()),
+            );
         }
         ("GET", "/api/events") => {
-            let events = read_recent_events(50);
-            let json = serde_json::to_string(&events).unwrap_or_else(|_| "[]".into());
-            write_response(&mut stream, "200 OK", "application/json", &json);
+            json_ok(
+                &mut stream,
+                &serde_json::to_string(&read_recent_events(50)).unwrap_or_else(|_| "[]".into()),
+            );
         }
         ("GET", "/api/rules") => {
             let summaries: Vec<rules::RuleSummary> = rules::load_all_rules(None)
                 .into_iter()
                 .map(|r| r.summary())
                 .collect();
-            let json = serde_json::to_string(&summaries).unwrap_or_else(|_| "[]".into());
-            write_response(&mut stream, "200 OK", "application/json", &json);
+            json_ok(
+                &mut stream,
+                &serde_json::to_string(&summaries).unwrap_or_else(|_| "[]".into()),
+            );
+        }
+        ("GET", "/api/yara") => {
+            let list = yara_engine::YaraEngine::load(None)
+                .map(|e| e.summaries)
+                .unwrap_or_default();
+            json_ok(
+                &mut stream,
+                &serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()),
+            );
         }
         ("POST", "/api/scan") => {
             let parsed: Result<Value, _> = serde_json::from_slice(&body_buf);
-            let (target, use_ai) = parsed
+            let (target, use_ai, use_q) = parsed
                 .ok()
                 .map(|v| {
                     let p = v
@@ -364,7 +630,11 @@ fn handle_client(mut stream: TcpStream) {
                         .unwrap_or("")
                         .to_string();
                     let ai = v.get("ai").and_then(|b| b.as_bool()).unwrap_or(false);
-                    (p, ai)
+                    let q = v
+                        .get("quarantine")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false);
+                    (p, ai, q)
                 })
                 .unwrap_or_default();
             if target.trim().is_empty() {
@@ -381,15 +651,23 @@ fn handle_client(mut stream: TcpStream) {
             } else {
                 None
             };
-            match scanner::scan_path_with_options(Path::new(target.trim()), ai_cfg.as_ref(), None) {
-                Ok(report) => {
-                    let json = serde_json::to_string(&report).unwrap_or_else(|_| "{}".into());
-                    write_response(&mut stream, "200 OK", "application/json", &json);
-                }
-                Err(e) => {
-                    let json = serde_json::json!({ "error": e }).to_string();
-                    write_response(&mut stream, "400 Bad Request", "application/json", &json);
-                }
+            match scanner::scan_path_full(
+                Path::new(target.trim()),
+                ai_cfg.as_ref(),
+                None,
+                None,
+                use_q,
+            ) {
+                Ok(report) => json_ok(
+                    &mut stream,
+                    &serde_json::to_string(&report).unwrap_or_else(|_| "{}".into()),
+                ),
+                Err(e) => write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    &serde_json::json!({ "error": e }).to_string(),
+                ),
             }
         }
         _ => write_response(
@@ -410,7 +688,7 @@ pub fn run_ui(port: u16) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    eprintln!("AgentGate Security Cockpit listening on http://{addr} (local-only)");
+    eprintln!("AgentGate Security Cockpit v1.0.0 listening on http://{addr} (local-only)");
     for stream in listener.incoming().flatten() {
         handle_client(stream);
     }

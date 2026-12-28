@@ -1,0 +1,370 @@
+use crate::config;
+use colored::Colorize;
+use serde::Serialize;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ShieldStatus {
+    pub os: String,
+    pub kernel: String,
+    pub bpf_lsm_enabled: bool,
+    pub btf_present: bool,
+    pub bpf_obj_path: String,
+    pub bpf_obj_ready: bool,
+    pub shield_service_active: bool,
+    pub guard_service_active: bool,
+    pub tray_service_active: bool,
+    pub enforcement_mode: String,
+    pub auto_quarantine: bool,
+    pub active_summary: String,
+}
+
+pub fn default_bpf_obj_path() -> PathBuf {
+    let sys_path = PathBuf::from("/usr/local/share/agentgate/agentgate_lsm.bpf.o");
+    if sys_path.exists() {
+        return sys_path;
+    }
+    config::home_dir().join(".local/share/agentgate/agentgate_lsm.bpf.o")
+}
+
+#[cfg(target_os = "linux")]
+pub fn collect_shield_status(custom_obj: Option<&Path>) -> ShieldStatus {
+    let home = config::home_dir();
+    let pol = crate::policy::load_policy(&home);
+    let kernel = fs::read_to_string("/proc/sys/kernel/osrelease")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let lsm = fs::read_to_string("/sys/kernel/security/lsm").unwrap_or_default();
+    let bpf_lsm_enabled = lsm.split(',').any(|x| x.trim() == "bpf");
+    let btf_present = Path::new("/sys/kernel/btf/vmlinux").exists();
+    let obj_path = custom_obj
+        .map(PathBuf::from)
+        .unwrap_or_else(default_bpf_obj_path);
+    let bpf_obj_ready = obj_path.exists();
+
+    let shield_service_active = Command::new("systemctl")
+        .args(["is-active", "--quiet", "agentgate-shield.service"])
+        .status()
+        .is_ok_and(|s| s.success());
+    let guard_service_active = Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", "agentgate-guard.service"])
+        .status()
+        .is_ok_and(|s| s.success());
+    let tray_service_active = Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", "agentgate-tray.service"])
+        .status()
+        .is_ok_and(|s| s.success());
+
+    let active_summary = if shield_service_active {
+        "KERNEL_ENFORCING"
+    } else if guard_service_active {
+        "USER_GUARD_ACTIVE"
+    } else if bpf_lsm_enabled && btf_present && bpf_obj_ready {
+        "READY_TO_ENABLE"
+    } else {
+        "STANDBY"
+    }
+    .to_string();
+
+    ShieldStatus {
+        os: "linux".to_string(),
+        kernel,
+        bpf_lsm_enabled,
+        btf_present,
+        bpf_obj_path: obj_path.display().to_string(),
+        bpf_obj_ready,
+        shield_service_active,
+        guard_service_active,
+        tray_service_active,
+        enforcement_mode: pol.enforcement_mode,
+        auto_quarantine: pol.auto_quarantine,
+        active_summary,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn collect_shield_status(custom_obj: Option<&Path>) -> ShieldStatus {
+    let pol = crate::policy::load_policy(&config::home_dir());
+    let obj_path = custom_obj
+        .map(PathBuf::from)
+        .unwrap_or_else(default_bpf_obj_path);
+    ShieldStatus {
+        os: std::env::consts::OS.to_string(),
+        kernel: "non-linux".to_string(),
+        bpf_lsm_enabled: false,
+        btf_present: false,
+        bpf_obj_path: obj_path.display().to_string(),
+        bpf_obj_ready: false,
+        shield_service_active: false,
+        guard_service_active: false,
+        tray_service_active: false,
+        enforcement_mode: pol.enforcement_mode,
+        auto_quarantine: pol.auto_quarantine,
+        active_summary: "ENDPOINT_SECURITY_PLANNED".to_string(),
+    }
+}
+
+pub fn print_shield_status(custom_obj: Option<&Path>, json_out: bool) -> ExitCode {
+    let st = collect_shield_status(custom_obj);
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+    } else {
+        println!(
+            "\n{} AgentGate Kernel & Real-Time Shield | Status: {}",
+            "🛡️".bold(),
+            st.active_summary.cyan().bold()
+        );
+        println!("  OS / Kernel        : {} / {}", st.os, st.kernel);
+        println!("  BPF LSM Enabled    : {}", st.bpf_lsm_enabled);
+        println!("  BTF vmlinux        : {}", st.btf_present);
+        println!(
+            "  eBPF Object Ready  : {} ({})",
+            st.bpf_obj_ready, st.bpf_obj_path
+        );
+        println!("  Kernel Shield Svc  : {}", st.shield_service_active);
+        println!("  User Guard Svc     : {}", st.guard_service_active);
+        println!("  Desktop Tray Svc   : {}", st.tray_service_active);
+        println!(
+            "  HIPS Policy Mode   : {} (auto_quarantine={})",
+            st.enforcement_mode, st.auto_quarantine
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(target_os = "linux")]
+pub fn run_shield_daemon(bpf_obj: Option<&Path>, mode_override: Option<&str>) -> ExitCode {
+    use crate::{guard, policy, proc_tree};
+    use aya::maps::{Array, HashMap, RingBuf};
+    use aya::programs::Lsm;
+    use aya::{Btf, Ebpf};
+    use chrono::Utc;
+    use std::net::Ipv4Addr;
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, Instant};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ShieldEvent {
+        ts_ns: u64,
+        pid: u32,
+        ppid: u32,
+        uid: u32,
+        event_type: u32,
+        target_ino: u64,
+        dst_ip: u32,
+        dst_port: u16,
+        blocked: u8,
+        _pad: u8,
+        comm: [u8; 16],
+    }
+
+    let home = config::home_dir();
+    let obj_path = bpf_obj
+        .map(PathBuf::from)
+        .unwrap_or_else(default_bpf_obj_path);
+    if !obj_path.exists() {
+        eprintln!(
+            "{} eBPF object not found at {}. Compile with `bash bpf/build_bpf.sh`.",
+            "ERROR:".red().bold(),
+            obj_path.display()
+        );
+        return ExitCode::from(2);
+    }
+
+    let btf = match Btf::from_sys_fs() {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!(
+                "{} Failed to load kernel BTF (/sys/kernel/btf/vmlinux): {e}",
+                "ERROR:".red().bold()
+            );
+            return ExitCode::from(2);
+        }
+    };
+
+    let mut bpf = match Ebpf::load_file(&obj_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!(
+                "{} Failed to load eBPF LSM object (requires root / CAP_BPF + CAP_PERFMON): {e}",
+                "ERROR:".red().bold()
+            );
+            return ExitCode::from(2);
+        }
+    };
+
+    for (prog_name, hook) in [
+        ("agentgate_file_open", "file_open"),
+        ("agentgate_bprm_check", "bprm_check_security"),
+        ("agentgate_socket_connect", "socket_connect"),
+    ] {
+        let Some(prog) = bpf.program_mut(prog_name) else {
+            eprintln!("{} Missing BPF program {prog_name}", "ERROR:".red().bold());
+            return ExitCode::from(2);
+        };
+        let lsm: &mut Lsm = match prog.try_into() {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!(
+                    "{} {prog_name} is not an LSM program: {e}",
+                    "ERROR:".red().bold()
+                );
+                return ExitCode::from(2);
+            }
+        };
+        if let Err(e) = lsm.load(hook, &btf) {
+            eprintln!(
+                "{} Failed to load LSM hook {hook}: {e}",
+                "ERROR:".red().bold()
+            );
+            return ExitCode::from(2);
+        }
+        if let Err(e) = lsm.attach() {
+            eprintln!(
+                "{} Failed to attach LSM hook {hook}: {e}",
+                "ERROR:".red().bold()
+            );
+            return ExitCode::from(2);
+        }
+        eprintln!("[agentgate-shield] attached lsm/{hook}");
+    }
+
+    let sync_policy = |bpf: &mut Ebpf| {
+        let pol = policy::load_policy(&home);
+        let enforce_val: u32 = match mode_override.unwrap_or(&pol.enforcement_mode) {
+            "enforce" => 1,
+            _ => 0,
+        };
+        if let Some(m) = bpf.map_mut("CONFIG_MAP")
+            && let Ok(mut arr) = Array::<_, u32>::try_from(m)
+        {
+            let _ = arr.set(0, &enforce_val, 0);
+        }
+
+        if let Some(m) = bpf.map_mut("TRUSTED_COMMS")
+            && let Ok(mut map) = HashMap::<_, [u8; 16], u32>::try_from(m)
+        {
+            for name in &pol.trusted_binaries {
+                let mut key = [0u8; 16];
+                let bytes = name.as_bytes();
+                let n = bytes.len().min(15);
+                key[..n].copy_from_slice(&bytes[..n]);
+                let _ = map.insert(&key, &1u32, 0);
+            }
+        }
+
+        if let Some(m) = bpf.map_mut("PROTECTED_INODES")
+            && let Ok(mut map) = HashMap::<_, u64, u32>::try_from(m)
+        {
+            for raw in &pol.protected_paths {
+                let p = policy::expand_tilde(&home, raw);
+                if let Ok(meta) = fs::metadata(&p) {
+                    let _ = map.insert(&meta.ino(), &1u32, 0);
+                }
+                if p.is_dir()
+                    && let Ok(entries) = fs::read_dir(&p)
+                {
+                    for e in entries.flatten() {
+                        if let Ok(m) = e.metadata() {
+                            let _ = map.insert(&m.ino(), &1u32, 0);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(m) = bpf.map_mut("BLOCKED_IPV4")
+            && let Ok(mut map) = HashMap::<_, u32, u32>::try_from(m)
+        {
+            for ip_s in &pol.blocked_ips {
+                if let Ok(ip) = ip_s.parse::<Ipv4Addr>() {
+                    let ip_be = u32::from_ne_bytes(ip.octets());
+                    let _ = map.insert(&ip_be, &1u32, 0);
+                }
+            }
+        }
+    };
+
+    sync_policy(&mut bpf);
+    eprintln!(
+        "[agentgate-shield] CO-RE eBPF LSM kernel shield ACTIVE (mode={})",
+        mode_override.unwrap_or("policy")
+    );
+
+    let mut last_sync = Instant::now();
+    loop {
+        if let Some(m) = bpf.map_mut("EVENTS")
+            && let Ok(mut rb) = RingBuf::try_from(m)
+        {
+            while let Some(item) = rb.next() {
+                if item.len() >= std::mem::size_of::<ShieldEvent>() {
+                    let ev =
+                        unsafe { std::ptr::read_unaligned(item.as_ptr() as *const ShieldEvent) };
+                    let comm_end = ev.comm.iter().position(|&b| b == 0).unwrap_or(16);
+                    let comm = String::from_utf8_lossy(&ev.comm[..comm_end]).to_string();
+                    let lineage = proc_tree::inspect_pid(ev.pid);
+                    let (rule_id, title, target) = match ev.event_type {
+                        1 => (
+                            "EBPF-VAULT",
+                            if ev.blocked != 0 {
+                                "Kernel blocked unauthorized credential vault read"
+                            } else {
+                                "Monitored credential vault read"
+                            }
+                            .to_string(),
+                            format!("inode:{} by {comm}", ev.target_ino),
+                        ),
+                        2 => (
+                            "EBPF-EXEC",
+                            "Kernel blocked execution of flagged inode".to_string(),
+                            format!("inode:{} by {comm}", ev.target_ino),
+                        ),
+                        _ => {
+                            let ip = Ipv4Addr::from(ev.dst_ip.to_ne_bytes());
+                            (
+                                "EBPF-NET",
+                                "Kernel blocked outbound connect to denylisted IP".to_string(),
+                                format!("{ip}:{} by {comm}", ev.dst_port),
+                            )
+                        }
+                    };
+                    guard::push_alert(
+                        &home,
+                        guard::PendingAlert {
+                            id: format!("bpf_{}_{}", Utc::now().format("%Y%m%d%H%M%S%3f"), ev.pid),
+                            ts: Utc::now().to_rfc3339(),
+                            severity: if ev.blocked != 0 { "CRITICAL" } else { "HIGH" }.to_string(),
+                            source: "ebpf-lsm".to_string(),
+                            rule_id: rule_id.to_string(),
+                            title,
+                            target,
+                            pid: Some(ev.pid),
+                            process_tree: Some(lineage.summary),
+                            quarantine_id: None,
+                            binary_name: Some(comm),
+                            acked: false,
+                        },
+                    );
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        if last_sync.elapsed() > Duration::from_secs(5) {
+            sync_policy(&mut bpf);
+            last_sync = Instant::now();
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn run_shield_daemon(_bpf_obj: Option<&Path>, _mode_override: Option<&str>) -> ExitCode {
+    eprintln!(
+        "{} CO-RE eBPF LSM shield is Linux-only. macOS uses EndpointSecurity (planned).",
+        "ERROR:".red().bold()
+    );
+    ExitCode::from(2)
+}

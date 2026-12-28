@@ -1,11 +1,11 @@
 [package]
 name = "agentgate"
-version = "0.3.0"
+version = "1.0.0"
 edition = "2024"
-description = "Local-first AI developer security gatekeeper: pre-install MCP/Skill scanner, ETDI runtime Rug-Pull proxy, cross-platform zero-trust sandbox, one-click MCP protection, and host baseline sentinel."
+description = "AI-era Huorong-style local security gatekeeper: CO-RE eBPF LSM kernel vault, YARA-X real-time guard, quarantine vault, ETDI MCP proxy, cross-platform zero-trust sandbox, and native tray popup."
 license = "Apache-2.0"
 repository = "https://github.com/momo-api/agentgate"
-keywords = ["security", "mcp", "ai-agent", "sandbox", "firewall"]
+keywords = ["security", "ebpf", "yara", "mcp", "ai-agent"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
@@ -13,6 +13,8 @@ chrono = { version = "0.4", features = ["clock"] }
 clap = { version = "4.5", features = ["derive"] }
 colored = "3.0"
 hex = "0.4"
+libc = "0.2"
+notify = "6.1"
 regex = "1.11"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -21,6 +23,10 @@ sha2 = "0.10"
 toml = "0.8"
 ureq = { version = "2.12", features = ["json"] }
 walkdir = "2.5"
+yara-x = { version = "1.25", default-features = false, features = ["constant-folding", "exact-atoms", "fast-regexp", "generate-proto-code", "elf-module", "pe-module", "macho-module", "math-module", "hash-module", "string-module"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+aya = "0.16"
 
 [dev-dependencies]
 tempfile = "3.14"

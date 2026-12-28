@@ -1,5 +1,7 @@
-use crate::config::AiScanConfig;
+use crate::config::{self, AiScanConfig};
+use crate::quarantine;
 use crate::rules::{Severity, is_benign_domain, load_all_rules, url_regex};
+use crate::yara_engine::YaraEngine;
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -10,7 +12,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 use walkdir::WalkDir;
 
-const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_TEXT_FILE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_YARA_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_AI_BUNDLE_BYTES: usize = 12 * 1024;
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -52,8 +55,10 @@ pub struct ScanReport {
     pub target: String,
     pub files_scanned: usize,
     pub rules_loaded: usize,
+    pub yara_rules_loaded: usize,
     pub verdict: String,
     pub findings: Vec<Finding>,
+    pub quarantined_files: Vec<String>,
     pub external_domains: BTreeMap<String, Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ai_verdict: Option<String>,
@@ -170,18 +175,29 @@ Do not add any text outside the JSON.";
 
 #[allow(dead_code)]
 pub fn scan_path(target: &Path) -> Result<ScanReport, String> {
-    scan_path_with_options(target, None, None)
+    scan_path_full(target, None, None, None, false)
 }
 
 #[allow(dead_code)]
 pub fn scan_path_with_ai(target: &Path, ai: Option<&AiScanConfig>) -> Result<ScanReport, String> {
-    scan_path_with_options(target, ai, None)
+    scan_path_full(target, ai, None, None, false)
 }
 
+#[allow(dead_code)]
 pub fn scan_path_with_options(
     target: &Path,
     ai: Option<&AiScanConfig>,
     extra_rules_dir: Option<&Path>,
+) -> Result<ScanReport, String> {
+    scan_path_full(target, ai, extra_rules_dir, None, false)
+}
+
+pub fn scan_path_full(
+    target: &Path,
+    ai: Option<&AiScanConfig>,
+    extra_rules_dir: Option<&Path>,
+    extra_yara_dir: Option<&Path>,
+    auto_quarantine: bool,
 ) -> Result<ScanReport, String> {
     if !target.exists() {
         return Err(format!("Target path does not exist: {}", target.display()));
@@ -189,8 +205,14 @@ pub fn scan_path_with_options(
 
     let rules = load_all_rules(extra_rules_dir);
     let rules_loaded = rules.len();
+    let yara = YaraEngine::load(extra_yara_dir)?;
+    let yara_rules_loaded = yara.rule_count();
+    let vault = quarantine::vault_dir(&config::home_dir());
+
     let u_re = url_regex();
     let mut findings = Vec::new();
+    let mut quarantined_files = Vec::new();
+    let mut critical_paths: BTreeMap<std::path::PathBuf, (String, String)> = BTreeMap::new();
     let mut domains: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut ai_samples: Vec<(String, String)> = Vec::new();
     let mut files_scanned = 0usize;
@@ -213,19 +235,17 @@ pub fn scan_path_with_options(
             Ok(m) => m,
             Err(_) => continue,
         };
-        if meta.len() == 0 || meta.len() > MAX_FILE_BYTES {
+        if meta.len() == 0 || meta.len() > MAX_YARA_FILE_BYTES {
             continue;
         }
         let path = entry.path();
+        if path.starts_with(&vault) {
+            continue;
+        }
         let bytes = match fs::read(path) {
             Ok(b) => b,
             Err(_) => continue,
         };
-        // Skip binary files (NUL byte in first 4KB)
-        if bytes.iter().take(4096).any(|&b| b == 0) {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&bytes);
         files_scanned += 1;
 
         let rel = path
@@ -238,6 +258,31 @@ pub fn scan_path_with_options(
         } else {
             rel
         };
+
+        // 1. Run VirusTotal YARA-X engine on ALL files (including ELF / PE / Mach-O binaries)
+        for ym in yara.scan_bytes(&bytes) {
+            let rid = format!("YARA:{}", ym.rule_name);
+            if ym.severity == Severity::Critical {
+                critical_paths
+                    .entry(path.to_path_buf())
+                    .or_insert_with(|| (rid.clone(), ym.description.clone()));
+            }
+            findings.push(Finding {
+                rule_id: rid,
+                owasp: ym.owasp,
+                severity: ym.severity,
+                title: ym.description,
+                file: rel.clone(),
+                line: 0,
+                snippet: "binary/yara signature match".to_string(),
+            });
+        }
+
+        // 2. Skip NUL-byte binaries and oversized files for text regex rules
+        if bytes.len() > MAX_TEXT_FILE_BYTES || bytes.iter().take(4096).any(|&b| b == 0) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
         let lower_name = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -266,6 +311,11 @@ pub fn scan_path_with_options(
             for mat in rule.regex.find_iter(&text) {
                 let line = text[..mat.start()].bytes().filter(|&b| b == b'\n').count() + 1;
                 let snippet: String = mat.as_str().replace('\n', " ").chars().take(120).collect();
+                if rule.severity == Severity::Critical {
+                    critical_paths
+                        .entry(path.to_path_buf())
+                        .or_insert_with(|| (rule.id.clone(), rule.title.clone()));
+                }
                 findings.push(Finding {
                     rule_id: rule.id.clone(),
                     owasp: rule.owasp.clone(),
@@ -316,6 +366,14 @@ pub fn scan_path_with_options(
         }
     }
 
+    if auto_quarantine {
+        for (p, (rid, reason)) in critical_paths {
+            if let Ok(entry) = quarantine::quarantine_file(&p, &rid, &reason) {
+                quarantined_files.push(format!("{} -> {}", entry.original_path, entry.id));
+            }
+        }
+    }
+
     findings.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.file.cmp(&b.file)));
 
     let has_critical = findings.iter().any(|f| f.severity == Severity::Critical)
@@ -339,8 +397,10 @@ pub fn scan_path_with_options(
         target: target.display().to_string(),
         files_scanned,
         rules_loaded,
+        yara_rules_loaded,
         verdict,
         findings,
+        quarantined_files,
         external_domains,
         ai_verdict,
     })
@@ -351,8 +411,11 @@ pub fn run_scan(
     json_out: bool,
     ai: Option<&AiScanConfig>,
     extra_rules_dir: Option<&Path>,
+    extra_yara_dir: Option<&Path>,
+    auto_quarantine: bool,
 ) -> ExitCode {
-    let report = match scan_path_with_options(target, ai, extra_rules_dir) {
+    let report = match scan_path_full(target, ai, extra_rules_dir, extra_yara_dir, auto_quarantine)
+    {
         Ok(r) => r,
         Err(e) => {
             eprintln!("{} {}", "ERROR:".red().bold(), e);
@@ -377,11 +440,12 @@ pub fn run_scan(
             .map(|v| format!(" | AI: {v}"))
             .unwrap_or_default();
         println!(
-            "\n{} AgentGate Pre-Install Scan | Target: {} | Files: {} | Rules: {}{} | Verdict: {}",
+            "\n{} AgentGate Scan | Target: {} | Files: {} | Rules: {} + {} YARA{} | Verdict: {}",
             "🛡️".bold(),
             report.target,
             report.files_scanned,
             report.rules_loaded,
+            report.yara_rules_loaded,
             ai_tag,
             badge
         );
@@ -400,6 +464,12 @@ pub fn run_scan(
                     sev, f.rule_id, f.owasp, f.file, f.line
                 );
                 println!("      {} -> {}", f.title, f.snippet.dimmed());
+            }
+        }
+        if !report.quarantined_files.is_empty() {
+            println!("\nQuarantined ({}):", report.quarantined_files.len());
+            for q in &report.quarantined_files {
+                println!("  {} {}", "LOCKED:".red().bold(), q);
             }
         }
         println!(
@@ -471,6 +541,10 @@ mod tests {
         assert_eq!(report.verdict, "BLOCK");
         let ids: Vec<&str> = report.findings.iter().map(|f| f.rule_id.as_str()).collect();
         assert!(ids.contains(&"AG-011"), "missing EICAR rule");
+        assert!(
+            ids.contains(&"YARA:AG_YARA_EICAR_Test"),
+            "missing YARA EICAR"
+        );
         assert!(ids.contains(&"AG-012"), "missing secret rule");
         assert!(ids.contains(&"AG-013"), "missing persistence rule");
     }
@@ -480,7 +554,6 @@ mod tests {
         let dir = tempdir().unwrap();
         let rules_dir = tempdir().unwrap();
 
-        // Invisible Unicode tag block inside .cursorrules
         let hidden = "\u{E0049}\u{E0067}\u{E006E}";
         fs::write(
             dir.path().join(".cursorrules"),

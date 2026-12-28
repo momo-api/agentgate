@@ -1,4 +1,6 @@
 /target
 Cargo.lock
 *.bak
+*.bpf.o
+bpf/vmlinux.h
 .DS_Store
