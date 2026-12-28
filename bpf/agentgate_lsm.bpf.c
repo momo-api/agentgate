@@ -92,6 +92,30 @@ static __always_inline void emit_event(
     bpf_ringbuf_submit(ev, 0);
 }
 
+static __always_inline int is_trusted_process(struct comm_key *out_comm) {
+    struct comm_key ck = {};
+    bpf_get_current_comm(ck.name, sizeof(ck.name));
+    __builtin_memcpy(out_comm->name, ck.name, 16);
+    if (bpf_map_lookup_elem(&TRUSTED_COMMS, &ck))
+        return 1;
+
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+    if (!task)
+        return 0;
+    struct task_struct *leader = 0;
+    CORE_READ(leader, task, group_leader);
+    if (!leader)
+        return 0;
+    struct comm_key leader_ck = {};
+    CORE_READ(leader_ck.name, leader, comm);
+    if (leader_ck.name[0] != 0) {
+        __builtin_memcpy(out_comm->name, leader_ck.name, 16);
+        if (bpf_map_lookup_elem(&TRUSTED_COMMS, &leader_ck))
+            return 1;
+    }
+    return 0;
+}
+
 SEC("lsm/file_open")
 int agentgate_file_open(unsigned long long *ctx) {
     struct file *file = (struct file *)(unsigned long)ctx[0];
@@ -130,8 +154,7 @@ int agentgate_file_open(unsigned long long *ctx) {
     }
 
     struct comm_key ck = {};
-    bpf_get_current_comm(ck.name, sizeof(ck.name));
-    if (bpf_map_lookup_elem(&TRUSTED_COMMS, &ck))
+    if (is_trusted_process(&ck))
         return 0;
 
     int enforce = is_enforce_mode();

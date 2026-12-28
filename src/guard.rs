@@ -105,7 +105,9 @@ pub fn push_alert(home: &Path, alert: PendingAlert) {
     );
 
     #[cfg(target_os = "linux")]
-    if alert.severity == "CRITICAL" {
+    if alert.severity == "CRITICAL"
+        && (std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some())
+    {
         let body = format!("[{}] {}\n{}", alert.rule_id, alert.title, alert.target);
         let _ = Command::new("notify-send")
             .args([

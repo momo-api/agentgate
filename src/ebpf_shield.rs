@@ -236,64 +236,100 @@ pub fn run_shield_daemon(bpf_obj: Option<&Path>, mode_override: Option<&str>) ->
         eprintln!("[agentgate-shield] attached lsm/{hook}");
     }
 
-    let sync_policy = |bpf: &mut Ebpf| {
+    let mut inode_paths: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+    let mut last_pol_mtime: Option<std::time::SystemTime> = None;
+    let mut last_ip_mtime: Option<std::time::SystemTime> = None;
+    let ui_port = config::load_config().ui_port.unwrap_or(17654);
+    let ingest_url = format!("http://127.0.0.1:{ui_port}/api/alerts/ingest");
+    let http_agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(2))
+        .build();
+
+    let file_mtime = |p: &Path| fs::metadata(p).ok().and_then(|m| m.modified().ok());
+
+    let mut sync_policy = |bpf: &mut Ebpf,
+                           inode_paths: &mut std::collections::HashMap<u64, String>,
+                           force: bool| {
+        let pol_path = policy::policy_path(&home);
+        let ip_path = crate::feeds::ip_feed_path(&home);
+        let cur_pol_m = file_mtime(&pol_path);
+        let cur_ip_m = file_mtime(&ip_path);
+        let pol_changed = force || cur_pol_m != last_pol_mtime;
+        let ip_changed = force || cur_ip_m != last_ip_mtime;
+        if !pol_changed && !ip_changed {
+            return;
+        }
+        last_pol_mtime = cur_pol_m;
+        last_ip_mtime = cur_ip_m;
+
         let pol = policy::load_policy(&home);
-        let enforce_val: u32 = match mode_override.unwrap_or(&pol.enforcement_mode) {
-            "enforce" => 1,
-            _ => 0,
-        };
-        if let Some(m) = bpf.map_mut("CONFIG_MAP")
-            && let Ok(mut arr) = Array::<_, u32>::try_from(m)
-        {
-            let _ = arr.set(0, &enforce_val, 0);
-        }
-
-        if let Some(m) = bpf.map_mut("TRUSTED_COMMS")
-            && let Ok(mut map) = HashMap::<_, [u8; 16], u32>::try_from(m)
-        {
-            for name in &pol.trusted_binaries {
-                let mut key = [0u8; 16];
-                let bytes = name.as_bytes();
-                let n = bytes.len().min(15);
-                key[..n].copy_from_slice(&bytes[..n]);
-                let _ = map.insert(&key, &1u32, 0);
+        if pol_changed {
+            let enforce_val: u32 = match mode_override.unwrap_or(&pol.enforcement_mode) {
+                "enforce" => 1,
+                _ => 0,
+            };
+            if let Some(m) = bpf.map_mut("CONFIG_MAP")
+                && let Ok(mut arr) = Array::<_, u32>::try_from(m)
+            {
+                let _ = arr.set(0, &enforce_val, 0);
             }
-        }
 
-        if let Some(m) = bpf.map_mut("PROTECTED_INODES")
-            && let Ok(mut map) = HashMap::<_, u64, u32>::try_from(m)
-        {
-            for raw in &pol.protected_paths {
-                if let Some(dir_raw) = raw.strip_suffix("/*.kdbx") {
-                    let dir = policy::expand_tilde(&home, dir_raw);
-                    if let Ok(entries) = fs::read_dir(&dir) {
+            if let Some(m) = bpf.map_mut("TRUSTED_COMMS")
+                && let Ok(mut map) = HashMap::<_, [u8; 16], u32>::try_from(m)
+            {
+                for name in &pol.trusted_binaries {
+                    let mut key = [0u8; 16];
+                    let bytes = name.as_bytes();
+                    let n = bytes.len().min(15);
+                    key[..n].copy_from_slice(&bytes[..n]);
+                    let _ = map.insert(&key, &1u32, 0);
+                }
+            }
+
+            if let Some(m) = bpf.map_mut("PROTECTED_INODES")
+                && let Ok(mut map) = HashMap::<_, u64, u32>::try_from(m)
+            {
+                inode_paths.clear();
+                for raw in &pol.protected_paths {
+                    if let Some(dir_raw) = raw.strip_suffix("/*.kdbx") {
+                        let dir = policy::expand_tilde(&home, dir_raw);
+                        if let Ok(entries) = fs::read_dir(&dir) {
+                            for e in entries.flatten() {
+                                let fp = e.path();
+                                if fp
+                                    .extension()
+                                    .and_then(|s| s.to_str())
+                                    .is_some_and(|x| x.eq_ignore_ascii_case("kdbx"))
+                                    && let Ok(meta) = e.metadata()
+                                {
+                                    let _ = map.insert(&meta.ino(), &1u32, 0);
+                                    inode_paths.insert(meta.ino(), fp.display().to_string());
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    let p = policy::expand_tilde(&home, raw);
+                    if let Ok(meta) = fs::metadata(&p) {
+                        let _ = map.insert(&meta.ino(), &1u32, 0);
+                        inode_paths.insert(meta.ino(), p.display().to_string());
+                    }
+                    if p.is_dir()
+                        && let Ok(entries) = fs::read_dir(&p)
+                    {
                         for e in entries.flatten() {
-                            let fp = e.path();
-                            if fp
-                                .extension()
-                                .and_then(|s| s.to_str())
-                                .is_some_and(|x| x.eq_ignore_ascii_case("kdbx"))
-                                && let Ok(m) = e.metadata()
-                            {
-                                let _ = map.insert(&m.ino(), &1u32, 0);
+                            if let Ok(meta) = e.metadata() {
+                                let _ = map.insert(&meta.ino(), &1u32, 0);
+                                inode_paths.insert(meta.ino(), e.path().display().to_string());
                             }
                         }
                     }
-                    continue;
                 }
-                let p = policy::expand_tilde(&home, raw);
-                if let Ok(meta) = fs::metadata(&p) {
-                    let _ = map.insert(&meta.ino(), &1u32, 0);
-                }
-                if p.is_dir()
-                    && let Ok(entries) = fs::read_dir(&p)
-                {
-                    for e in entries.flatten() {
-                        if let Ok(m) = e.metadata() {
-                            let _ = map.insert(&m.ino(), &1u32, 0);
-                        }
-                    }
-                }
+                eprintln!(
+                    "[agentgate-shield] synced {} protected vault inodes & {} trusted comms",
+                    inode_paths.len(),
+                    pol.trusted_binaries.len()
+                );
             }
         }
 
@@ -324,12 +360,14 @@ pub fn run_shield_daemon(bpf_obj: Option<&Path>, mode_override: Option<&str>) ->
         }
     };
 
-    sync_policy(&mut bpf);
+    sync_policy(&mut bpf, &mut inode_paths, true);
     eprintln!(
         "[agentgate-shield] CO-RE eBPF LSM kernel shield ACTIVE (mode={})",
         mode_override.unwrap_or("policy")
     );
 
+    let mut dedup: std::collections::HashMap<(u32, String, String), Instant> =
+        std::collections::HashMap::new();
     let mut last_sync = Instant::now();
     loop {
         if let Some(m) = bpf.map_mut("EVENTS")
@@ -341,7 +379,10 @@ pub fn run_shield_daemon(bpf_obj: Option<&Path>, mode_override: Option<&str>) ->
                         unsafe { std::ptr::read_unaligned(item.as_ptr() as *const ShieldEvent) };
                     let comm_end = ev.comm.iter().position(|&b| b == 0).unwrap_or(16);
                     let comm = String::from_utf8_lossy(&ev.comm[..comm_end]).to_string();
-                    let lineage = proc_tree::inspect_pid(ev.pid);
+                    let path_label = inode_paths
+                        .get(&ev.target_ino)
+                        .cloned()
+                        .unwrap_or_else(|| format!("inode:{}", ev.target_ino));
                     let (rule_id, title, target) = match ev.event_type {
                         1 => (
                             "EBPF-VAULT",
@@ -351,12 +392,12 @@ pub fn run_shield_daemon(bpf_obj: Option<&Path>, mode_override: Option<&str>) ->
                                 "Monitored credential vault read"
                             }
                             .to_string(),
-                            format!("inode:{} by {comm}", ev.target_ino),
+                            format!("{path_label} by {comm}"),
                         ),
                         2 => (
                             "EBPF-EXEC",
                             "Kernel blocked execution of flagged inode".to_string(),
-                            format!("inode:{} by {comm}", ev.target_ino),
+                            format!("{path_label} by {comm}"),
                         ),
                         _ => {
                             let ip = Ipv4Addr::from(ev.dst_ip.to_ne_bytes());
@@ -367,39 +408,62 @@ pub fn run_shield_daemon(bpf_obj: Option<&Path>, mode_override: Option<&str>) ->
                             )
                         }
                     };
-                    guard::push_alert(
-                        &home,
-                        guard::PendingAlert {
-                            id: format!("bpf_{}_{}", Utc::now().format("%Y%m%d%H%M%S%3f"), ev.pid),
-                            ts: Utc::now().to_rfc3339(),
-                            severity: if ev.blocked != 0 { "CRITICAL" } else { "HIGH" }.to_string(),
-                            source: "ebpf-lsm".to_string(),
-                            rule_id: rule_id.to_string(),
-                            title,
-                            target,
-                            pid: Some(ev.pid),
-                            process_tree: Some(lineage.summary),
-                            quarantine_id: None,
-                            binary_name: Some(comm),
-                            remote_ip: if ev.event_type == 3 {
-                                Some(Ipv4Addr::from(ev.dst_ip.to_ne_bytes()).to_string())
-                            } else {
-                                None
-                            },
-                            remote_port: if ev.event_type == 3 {
-                                Some(ev.dst_port)
-                            } else {
-                                None
-                            },
-                            acked: false,
-                        },
+                    let now = Instant::now();
+                    let key = (ev.event_type, comm.clone(), target.clone());
+                    if let Some(prev) = dedup.get(&key)
+                        && now.duration_since(*prev) < Duration::from_secs(10)
+                    {
+                        continue;
+                    }
+                    dedup.insert(key, now);
+                    if dedup.len() > 2000 {
+                        dedup.retain(|_, t| now.duration_since(*t) < Duration::from_secs(10));
+                    }
+
+                    eprintln!(
+                        "[agentgate-shield] {} [{}] {} | target={} | pid={} comm={}",
+                        if ev.blocked != 0 { "BLOCK" } else { "OBSERVE" },
+                        rule_id,
+                        title,
+                        target,
+                        ev.pid,
+                        comm
                     );
+
+                    let lineage = proc_tree::inspect_pid(ev.pid);
+                    let alert = guard::PendingAlert {
+                        id: format!("bpf_{}_{}", Utc::now().format("%Y%m%d%H%M%S%3f"), ev.pid),
+                        ts: Utc::now().to_rfc3339(),
+                        severity: if ev.blocked != 0 { "CRITICAL" } else { "HIGH" }.to_string(),
+                        source: "ebpf-lsm".to_string(),
+                        rule_id: rule_id.to_string(),
+                        title,
+                        target,
+                        pid: Some(ev.pid),
+                        process_tree: Some(lineage.summary),
+                        quarantine_id: None,
+                        binary_name: Some(comm),
+                        remote_ip: if ev.event_type == 3 {
+                            Some(Ipv4Addr::from(ev.dst_ip.to_ne_bytes()).to_string())
+                        } else {
+                            None
+                        },
+                        remote_port: if ev.event_type == 3 {
+                            Some(ev.dst_port)
+                        } else {
+                            None
+                        },
+                        acked: false,
+                    };
+                    if http_agent.post(&ingest_url).send_json(&alert).is_err() {
+                        guard::push_alert(&home, alert);
+                    }
                 }
             }
         }
         std::thread::sleep(Duration::from_millis(120));
         if last_sync.elapsed() > Duration::from_secs(5) {
-            sync_policy(&mut bpf);
+            sync_policy(&mut bpf, &mut inode_paths, false);
             last_sync = Instant::now();
         }
     }

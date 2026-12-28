@@ -354,6 +354,21 @@ fn handle_client(mut stream: TcpStream) {
             let ok = guard::ack_alert(&home, &id);
             json_ok(&mut stream, &serde_json::json!({"ok": ok}).to_string());
         }
+        ("POST", "/api/alerts/ingest") => {
+            match serde_json::from_slice::<guard::PendingAlert>(&body_buf) {
+                Ok(alert) => {
+                    guard::push_alert(&home, alert);
+                    json_ok(&mut stream, r#"{"ok":true}"#);
+                }
+                Err(e) => write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    &serde_json::json!({"error": format!("Invalid alert payload: {e}")})
+                        .to_string(),
+                ),
+            }
+        }
         ("POST", "/api/alerts/simulate") => {
             let alert = guard::PendingAlert {
                 id: format!("sim_{}", Utc::now().format("%Y%m%d%H%M%S%3f")),

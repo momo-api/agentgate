@@ -59,7 +59,9 @@ struct linux_binprm {
 
 struct task_struct {
     struct task_struct *real_parent;
+    struct task_struct *group_leader;
     __s32 tgid;
+    char comm[16];
 } __attribute__((preserve_access_index));
 
 struct sockaddr {

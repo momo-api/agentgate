@@ -12,6 +12,7 @@ use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+#[cfg(target_os = "linux")]
 use std::time::SystemTime;
 
 #[allow(dead_code)]
@@ -116,18 +117,23 @@ fn build_inode_pid_map_filtered(needed: &HashSet<u64>) -> HashMap<u64, (u32, Str
     map
 }
 
+#[allow(dead_code)]
 pub fn snapshot_path(home: &Path) -> PathBuf {
     home.join(".config/agentgate/live_net.json")
 }
 
+#[cfg(target_os = "linux")]
 fn file_mtime(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct NetMonitorCache {
     policy: policy::HipsPolicy,
+    #[cfg(target_os = "linux")]
     policy_mtime: Option<SystemTime>,
     malicious_ips: HashSet<Ipv4Addr>,
+    #[cfg(target_os = "linux")]
     ip_feed_mtime: Option<SystemTime>,
     #[cfg(target_os = "linux")]
     inode_cache: HashMap<u64, (u32, String)>,
@@ -144,8 +150,10 @@ impl NetMonitorCache {
     pub fn new() -> Self {
         Self {
             policy: policy::HipsPolicy::default(),
+            #[cfg(target_os = "linux")]
             policy_mtime: None,
             malicious_ips: HashSet::new(),
+            #[cfg(target_os = "linux")]
             ip_feed_mtime: None,
             #[cfg(target_os = "linux")]
             inode_cache: HashMap::new(),
@@ -301,6 +309,7 @@ pub fn collect_live_connections(home: &Path) -> Vec<LiveConnection> {
     NetMonitorCache::new().collect_live_connections_cached(home)
 }
 
+#[allow(dead_code)]
 pub fn is_safe_to_kill(pid: u32, comm: &str) -> Result<(), String> {
     if pid <= 1 || pid == std::process::id() {
         return Err(format!("Refusing to terminate protected PID {pid}"));

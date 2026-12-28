@@ -1,6 +1,6 @@
 [package]
 name = "agentgate"
-version = "1.3.0"
+version = "1.3.1"
 edition = "2024"
 description = "AI-era Huorong-style local security gatekeeper: CO-RE eBPF LSM kernel vault, YARA-X real-time guard, quarantine vault, ETDI MCP proxy, cross-platform zero-trust sandbox, and native tray popup."
 license = "Apache-2.0"
