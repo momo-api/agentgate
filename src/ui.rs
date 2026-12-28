@@ -1,6 +1,6 @@
 use crate::{
     audit, config, ebpf_shield, feeds, guard, net_monitor, policy, protect, quarantine, rules,
-    scanner, yara_engine,
+    scanner, update, yara_engine,
 };
 use chrono::Utc;
 use serde_json::Value;
@@ -15,7 +15,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AgentGate Security Cockpit v1.1</title>
+<title>AgentGate Security Cockpit v__VERSION__</title>
 <style>
   :root{--bg:#0a0f16;--card:#121a24;--sub:#0d141d;--border:#233142;--text:#e8eef6;--muted:#8ba0b8;--ok:#22c55e;--info:#38bdf8;--warn:#f59e0b;--alert:#ef4444;--accent:#3b82f6}
   *{box-sizing:border-box}
@@ -63,9 +63,10 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <body>
 <div class="wrap">
   <header>
-    <h1>AgentGate Security Cockpit <span class="ver">v1.1.0</span> <span id="verdict" class="badge">...</span></h1>
+    <h1>AgentGate Security Cockpit <span class="ver">v__VERSION__</span> <span id="verdict" class="badge">...</span> <button id="updateBtn" class="sm" style="display:none;background:#16a34a" onclick="applyUpdate()"></button></h1>
     <div class="row">
       <button class="sec" onclick="toggleLang()" id="langBtn">中文</button>
+      <button class="sec" onclick="loadUpdate(true)" id="chkUpdateBtn" data-i18n="checkUpdate">Check Update</button>
       <button class="sec" onclick="simulatePopup()" data-i18n="testPopup">Test Popup</button>
       <button class="sec" onclick="refreshAll()" data-i18n="reAudit">Re-Audit</button>
       <button onclick="runAudit(true)" data-i18n="saveBaseline">Save Baseline</button>
@@ -185,6 +186,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
 const I18N = {
   en: {
     reAudit: 'Re-Audit', saveBaseline: 'Save Baseline', testPopup: 'Test Popup',
+    checkUpdate: 'Check Update', upToDate: 'Up to date',
     kpiVerdict: 'Host Verdict', kpiRules: 'Rules / YARA-X', kpiFeeds: 'Hashes / C2 IPs',
     kpiMcp: 'Protected MCPs', kpiNet: 'Live Net / Quar', kpiShield: 'Real-Time Shield',
     feedsTitle: 'Threat Intelligence & Virus DB (SHA-256 + C2 IPs + YARA-X + ClamAV)',
@@ -204,6 +206,7 @@ const I18N = {
   },
   zh: {
     reAudit: '重新巡检', saveBaseline: '更新基线', testPopup: '演练弹窗',
+    checkUpdate: '检查更新', upToDate: '已是最新',
     kpiVerdict: '宿主机状态', kpiRules: '规则 / YARA-X', kpiFeeds: '病毒哈希 / C2 IP',
     kpiMcp: '已保护 MCP', kpiNet: '外连 / 隔离区', kpiShield: '实时主防状态',
     feedsTitle: '威胁情报与病毒特征库（SHA-256 + C2 IP + YARA-X + ClamAV）',
@@ -243,7 +246,8 @@ async function loadFeeds() {
     ['Malware SHA-256 DB', st.sha256_count > 0 ? 'OK' : 'INFO', `${st.sha256_count || 0} known malware hashes`],
     ['C2 / Malicious IPs', st.malicious_ip_count > 0 ? 'OK' : 'INFO', `${st.malicious_ip_count || 0} active blocklist IPs`],
     ['Community YARA Packs', st.community_yara_files > 0 ? 'OK' : 'INFO', `${st.community_yara_files || 0} validated .yar packs`],
-    ['ClamAV Companion', st.clamav_installed ? 'OK' : 'INFO', st.clamav_installed ? 'clamscan available (--clamav)' : 'Optional: bash scripts/setup-clamav.sh']
+    ['ClamAV Companion', st.clamav_installed ? 'OK' : 'INFO', st.clamav_installed ? 'clamscan available (--clamav)' : 'Optional: bash scripts/setup-clamav.sh'],
+    ['Daily Auto-Sync', st.auto_sync_active ? 'OK' : 'INFO', st.auto_sync_active ? 'agentgate-feeds.timer active (daily silent sync)' : 'Run agentgate daemon install to enable daily sync']
   ];
   document.getElementById('feedsGrid').innerHTML = items.map(([k,b,d]) =>
     `<div class="check"><div class="check-top"><span>${esc(k)}</span><span class="badge ${esc(b)}">${esc(b)}</span></div><div class="muted">${esc(d)}</div></div>`
@@ -415,7 +419,48 @@ async function runScan() {
   if (quarantine) { loadQuarantine(); loadEvents(); }
 }
 
-function refreshAll() { loadFeeds(); loadNet(); loadShield(); runAudit(false); loadProtect(); loadQuarantine(); loadPolicy(); loadEvents(); loadRules(); }
+async function loadUpdate(force) {
+  const chkBtn = document.getElementById('chkUpdateBtn');
+  const updBtn = document.getElementById('updateBtn');
+  if (force) { chkBtn.disabled = true; chkBtn.textContent = '...'; }
+  try {
+    const st = await (await fetch('/api/update' + (force ? '?force=1' : ''))).json();
+    if (st && st.update_available) {
+      updBtn.style.display = 'inline-block';
+      updBtn.textContent = lang === 'zh' ? `⬆ 升级至 v${st.latest_version}` : `⬆ Update to v${st.latest_version}`;
+      updBtn.title = st.release_url || '';
+    } else {
+      updBtn.style.display = 'none';
+      if (force) {
+        chkBtn.textContent = st && st.error ? (lang === 'zh' ? '检查失败' : 'Check failed') : (I18N[lang] || I18N.en).upToDate;
+        setTimeout(() => applyLang(), 2500);
+      }
+    }
+  } catch (_) {
+    if (force) { chkBtn.textContent = lang === 'zh' ? '检查失败' : 'Check failed'; setTimeout(() => applyLang(), 2500); }
+  } finally {
+    if (force) { chkBtn.disabled = false; if (chkBtn.textContent === '...') applyLang(); }
+  }
+}
+async function applyUpdate() {
+  const updBtn = document.getElementById('updateBtn');
+  updBtn.disabled = true;
+  updBtn.textContent = lang === 'zh' ? '正在校验并升级...' : 'Updating & restarting...';
+  try {
+    const res = await fetch('/api/update/apply', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' });
+    const data = await res.json();
+    if (!res.ok) {
+      updBtn.disabled = false;
+      updBtn.textContent = data.error || 'Update failed';
+      return;
+    }
+    setTimeout(() => location.reload(), 2500);
+  } catch (_) {
+    setTimeout(() => location.reload(), 2500);
+  }
+}
+
+function refreshAll() { loadFeeds(); loadNet(); loadShield(); runAudit(false); loadProtect(); loadQuarantine(); loadPolicy(); loadEvents(); loadRules(); loadUpdate(false); }
 applyLang();
 refreshAll();
 </script>
@@ -510,8 +555,28 @@ fn handle_client(mut stream: TcpStream) {
             &mut stream,
             "200 OK",
             "text/html; charset=utf-8",
-            INDEX_HTML,
+            &INDEX_HTML.replace("__VERSION__", env!("CARGO_PKG_VERSION")),
         ),
+        ("GET", "/api/update") => {
+            let force = parts[1].contains("force=1");
+            json_ok(
+                &mut stream,
+                &serde_json::to_string(&update::check_for_updates(&home, force))
+                    .unwrap_or_else(|_| "{}".into()),
+            );
+        }
+        ("POST", "/api/update/apply") => match update::perform_self_update(&home, false, true) {
+            Ok(msg) => json_ok(
+                &mut stream,
+                &serde_json::json!({"ok": true, "message": msg}).to_string(),
+            ),
+            Err(e) => write_response(
+                &mut stream,
+                "400 Bad Request",
+                "application/json",
+                &serde_json::json!({"error": e}).to_string(),
+            ),
+        },
         ("GET", "/api/audit") => json_ok(
             &mut stream,
             &serde_json::to_string(&audit::collect_audit(false)).unwrap_or_else(|_| "{}".into()),
@@ -814,7 +879,10 @@ pub fn run_ui(port: u16) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    eprintln!("AgentGate Security Cockpit v1.1.0 listening on http://{addr} (local-only)");
+    eprintln!(
+        "AgentGate Security Cockpit v{} listening on http://{addr} (local-only)",
+        env!("CARGO_PKG_VERSION")
+    );
     for stream in listener.incoming().flatten() {
         handle_client(stream);
     }

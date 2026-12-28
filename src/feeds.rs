@@ -44,6 +44,8 @@ pub struct FeedStatus {
     pub malicious_ip_count: usize,
     pub community_yara_files: usize,
     pub clamav_installed: bool,
+    #[serde(default)]
+    pub auto_sync_active: bool,
     pub sources: Vec<String>,
 }
 
@@ -61,6 +63,29 @@ pub fn ip_feed_path(home: &Path) -> PathBuf {
 
 pub fn meta_path(home: &Path) -> PathBuf {
     feeds_dir(home).join("meta.json")
+}
+
+pub fn auto_sync_enabled() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("systemctl")
+            .args(["--user", "is-active", "agentgate-feeds.timer"])
+            .output()
+            .ok()
+            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "active")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("launchctl")
+            .args(["list"])
+            .output()
+            .ok()
+            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("io.agentgate.feeds"))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
 }
 
 pub fn clamav_available() -> bool {
@@ -160,6 +185,7 @@ pub fn collect_feed_status(home: &Path) -> FeedStatus {
         .and_then(|s| serde_json::from_str::<FeedStatus>(&s).ok())
         .unwrap_or_default();
     st.clamav_installed = clamav_available();
+    st.auto_sync_active = auto_sync_enabled();
     if st.sha256_count == 0 && hash_feed_path(home).exists() {
         st.sha256_count = HashDb::load(home).len();
     }
@@ -262,6 +288,7 @@ pub fn update_feeds(home: &Path) -> Result<FeedStatus, String> {
         },
         community_yara_files: yara_saved,
         clamav_installed: clamav_available(),
+        auto_sync_active: auto_sync_enabled(),
         sources,
     };
 

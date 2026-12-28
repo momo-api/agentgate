@@ -14,6 +14,7 @@ mod rules;
 mod sandbox;
 mod scanner;
 mod ui;
+mod update;
 mod yara_engine;
 
 use clap::{Parser, Subcommand};
@@ -170,6 +171,18 @@ enum Commands {
     Ui {
         #[arg(long, default_value_t = 17654)]
         port: u16,
+    },
+    /// Check GitHub Releases and perform SHA-256 verified self-update
+    Update {
+        /// Only check if a newer version is available
+        #[arg(long)]
+        check: bool,
+        /// Reinstall the latest release even if already on the same version
+        #[arg(long)]
+        force: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -368,5 +381,6 @@ fn main() -> ExitCode {
             DaemonAction::Status => daemon::status_daemon(),
         },
         Commands::Ui { port } => ui::run_ui(port),
+        Commands::Update { check, force, json } => update::run_update(check, force, json),
     }
 }

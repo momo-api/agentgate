@@ -54,6 +54,36 @@ WantedBy=timers.target\n"
 }
 
 #[allow(dead_code)]
+pub fn render_systemd_feeds_service(exe: &Path) -> String {
+    format!(
+        "[Unit]\n\
+Description=AgentGate Daily Silent Threat-Intel Feed Sync\n\
+After=network-online.target\n\
+\n\
+[Service]\n\
+Type=oneshot\n\
+ExecStart={exe} feed update\n\
+SuccessExitStatus=0 2\n",
+        exe = exe.display()
+    )
+}
+
+#[allow(dead_code)]
+pub fn render_systemd_feeds_timer() -> String {
+    "[Unit]\n\
+Description=Sync AgentGate Threat-Intel Feeds daily (silent)\n\
+\n\
+[Timer]\n\
+OnCalendar=daily\n\
+RandomizedDelaySec=15min\n\
+Persistent=true\n\
+\n\
+[Install]\n\
+WantedBy=timers.target\n"
+        .to_string()
+}
+
+#[allow(dead_code)]
 pub fn render_systemd_guard_service(exe: &Path) -> String {
     format!(
         "[Unit]\n\
@@ -141,6 +171,29 @@ pub fn render_launchd_audit_plist(exe: &Path, interval_min: u32) -> String {
     )
 }
 
+#[allow(dead_code)]
+pub fn render_launchd_feeds_plist(exe: &Path) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>io.agentgate.feeds</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{exe}</string>
+    <string>feed</string>
+    <string>update</string>
+  </array>
+  <key>StartInterval</key><integer>86400</integer>
+  <key>RunAtLoad</key><false/>
+</dict>
+</plist>
+"#,
+        exe = exe.display()
+    )
+}
+
 #[cfg(target_os = "linux")]
 pub fn install_daemon(port: u16, interval_min: u32) -> ExitCode {
     use std::fs;
@@ -173,6 +226,11 @@ pub fn install_daemon(port: u16, interval_min: u32) -> ExitCode {
             render_systemd_audit_timer(interval_min),
         ),
         (
+            "agentgate-feeds.service",
+            render_systemd_feeds_service(&exe),
+        ),
+        ("agentgate-feeds.timer", render_systemd_feeds_timer()),
+        (
             "agentgate-guard.service",
             render_systemd_guard_service(&exe),
         ),
@@ -180,6 +238,7 @@ pub fn install_daemon(port: u16, interval_min: u32) -> ExitCode {
     let mut enable_list = vec![
         "agentgate-ui.service",
         "agentgate-audit.timer",
+        "agentgate-feeds.timer",
         "agentgate-guard.service",
     ];
     if tray_bin.exists() {
@@ -229,7 +288,7 @@ pub fn install_daemon(port: u16, interval_min: u32) -> ExitCode {
 
     if ok_reload && ok_enable {
         println!(
-            "{} Installed & started systemd --user units (Cockpit :{}, Guard, Sentinel {}m{}).",
+            "{} Installed & started systemd --user units (Cockpit :{}, Guard, Sentinel {}m, Daily Feeds Sync{}).",
             "OK:".green().bold(),
             port,
             interval_min,
@@ -261,6 +320,7 @@ pub fn uninstall_daemon() -> ExitCode {
             "--now",
             "agentgate-ui.service",
             "agentgate-audit.timer",
+            "agentgate-feeds.timer",
             "agentgate-guard.service",
             "agentgate-tray.service",
         ])
@@ -270,6 +330,8 @@ pub fn uninstall_daemon() -> ExitCode {
         "agentgate-ui.service",
         "agentgate-audit.service",
         "agentgate-audit.timer",
+        "agentgate-feeds.service",
+        "agentgate-feeds.timer",
         "agentgate-guard.service",
         "agentgate-tray.service",
     ] {
@@ -294,6 +356,7 @@ pub fn status_daemon() -> ExitCode {
         "agentgate-guard.service",
         "agentgate-tray.service",
         "agentgate-audit.timer",
+        "agentgate-feeds.timer",
         "agentgate-audit.service",
     ] {
         let out = Command::new("systemctl")
@@ -333,6 +396,7 @@ pub fn install_daemon(port: u16, interval_min: u32) -> ExitCode {
         .unwrap_or_else(|_| Path::new("/usr/local/bin/agentgate").to_path_buf());
     let ui_plist = dir.join("io.agentgate.ui.plist");
     let audit_plist = dir.join("io.agentgate.audit.plist");
+    let feeds_plist = dir.join("io.agentgate.feeds.plist");
     if let Err(e) = fs::write(&ui_plist, render_launchd_ui_plist(&exe, port)) {
         eprintln!(
             "{} Failed to write {}: {e}",
@@ -349,7 +413,15 @@ pub fn install_daemon(port: u16, interval_min: u32) -> ExitCode {
         );
         return ExitCode::from(2);
     }
-    for p in [&ui_plist, &audit_plist] {
+    if let Err(e) = fs::write(&feeds_plist, render_launchd_feeds_plist(&exe)) {
+        eprintln!(
+            "{} Failed to write {}: {e}",
+            "ERROR:".red().bold(),
+            feeds_plist.display()
+        );
+        return ExitCode::from(2);
+    }
+    for p in [&ui_plist, &audit_plist, &feeds_plist] {
         let _ = Command::new("launchctl").args(["unload"]).arg(p).status();
         let _ = Command::new("launchctl")
             .args(["load", "-w"])
@@ -357,7 +429,7 @@ pub fn install_daemon(port: u16, interval_min: u32) -> ExitCode {
             .status();
     }
     println!(
-        "{} Installed & loaded launchd agents (Cockpit on http://127.0.0.1:{port}, Host Sentinel every {interval_min}m).",
+        "{} Installed & loaded launchd agents (Cockpit on http://127.0.0.1:{port}, Host Sentinel every {interval_min}m, Daily Feeds Sync).",
         "OK:".green().bold()
     );
     ExitCode::SUCCESS
@@ -369,7 +441,11 @@ pub fn uninstall_daemon() -> ExitCode {
     use std::process::Command;
 
     let dir = crate::config::home_dir().join("Library/LaunchAgents");
-    for name in ["io.agentgate.ui.plist", "io.agentgate.audit.plist"] {
+    for name in [
+        "io.agentgate.ui.plist",
+        "io.agentgate.audit.plist",
+        "io.agentgate.feeds.plist",
+    ] {
         let p = dir.join(name);
         let _ = Command::new("launchctl").args(["unload"]).arg(&p).status();
         let _ = fs::remove_file(p);
@@ -387,7 +463,11 @@ pub fn status_daemon() -> ExitCode {
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
-    for label in ["io.agentgate.ui", "io.agentgate.audit"] {
+    for label in [
+        "io.agentgate.ui",
+        "io.agentgate.audit",
+        "io.agentgate.feeds",
+    ] {
         let state = if txt.contains(label) {
             "loaded".green().bold()
         } else {
@@ -429,7 +509,13 @@ mod tests {
         assert!(tray_u.contains("graphical-session.target"));
         let timer = render_systemd_audit_timer(10);
         assert!(timer.contains("OnUnitActiveSec=10min"));
+        let feeds_svc = render_systemd_feeds_service(exe);
+        assert!(feeds_svc.contains("feed update"));
+        let feeds_timer = render_systemd_feeds_timer();
+        assert!(feeds_timer.contains("OnCalendar=daily"));
         let plist = render_launchd_audit_plist(exe, 15);
         assert!(plist.contains("<integer>900</integer>"));
+        let feeds_plist = render_launchd_feeds_plist(exe);
+        assert!(feeds_plist.contains("<integer>86400</integer>"));
     }
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AgentGate v1.1.1 Native Ubuntu Top-Bar Tray & Smart Huorong-Style Interactive Popup."""
+"""AgentGate Native Ubuntu Top-Bar Tray & Smart Huorong-Style Interactive Popup."""
 import json
 import os
 import signal
@@ -112,6 +112,9 @@ class AgentGateTray:
         self.seen_alert_ids = set()
         self.initialized = False
         self.active_popup = None
+        self.current_version = "1.2.0"
+        self.latest_update = None
+        self._poll_count = 0
         self.silent_mode = bool(load_prefs().get("silent_mode", False))
         self.indicator = AyatanaAppIndicator3.Indicator.new(
             "agentgate-tray",
@@ -123,7 +126,7 @@ class AgentGateTray:
         self.indicator.set_icon_full("shield-ok", "AgentGate Security")
 
         self.menu = Gtk.Menu()
-        self.status_item = Gtk.MenuItem(label="AgentGate v1.1.1 · Connecting...")
+        self.status_item = Gtk.MenuItem(label=f"AgentGate v{self.current_version} · Connecting...")
         self.status_item.set_sensitive(False)
         self.menu.append(self.status_item)
         self.menu.append(Gtk.SeparatorMenuItem())
@@ -145,6 +148,10 @@ class AgentGateTray:
             item.connect("activate", cb)
             self.menu.append(item)
 
+        self.update_item = Gtk.MenuItem(label="检查更新 (Check Update)")
+        self.update_item.connect("activate", self.on_update_clicked)
+        self.menu.append(self.update_item)
+
         self.menu.append(Gtk.SeparatorMenuItem())
         quit_item = Gtk.MenuItem(label="退出托盘 (Quit Tray)")
         quit_item.connect("activate", lambda _: Gtk.main_quit())
@@ -159,9 +166,42 @@ class AgentGateTray:
         self.poll()
         return True
 
+    def _refresh_update_label(self, upd):
+        if not isinstance(upd, dict):
+            return
+        self.latest_update = upd
+        cur = upd.get("current_version") or self.current_version
+        self.current_version = cur
+        if upd.get("update_available"):
+            latest = upd.get("latest_version", "")
+            self.update_item.set_label(f"⬆ 发现新版 v{latest} · 一键升级 (Update)")
+        elif upd.get("error"):
+            self.update_item.set_label("检查更新失败 (Retry Update Check)")
+        else:
+            self.update_item.set_label(f"检查更新 · 当前 v{cur} 已是最新")
+
+    def on_update_clicked(self, _):
+        if self.latest_update and self.latest_update.get("update_available"):
+            self.update_item.set_label("正在校验并升级...")
+            res = api_post("/api/update/apply", {})
+            if not res or not res.get("ok"):
+                self.update_item.set_label("升级失败 (Check Cockpit)")
+        else:
+            self.update_item.set_label("正在检查更新...")
+            upd = api_get("/api/update?force=1")
+            if upd:
+                self._refresh_update_label(upd)
+            else:
+                self.update_item.set_label("检查更新失败 (Retry Update Check)")
+
     def poll(self):
         audit = api_get("/api/audit")
         feeds = api_get("/api/feeds")
+        if self._poll_count == 0 or self._poll_count % 200 == 0:
+            upd = api_get("/api/update")
+            if upd:
+                self._refresh_update_label(upd)
+        self._poll_count += 1
         if audit:
             verdict = audit.get("verdict", "UNKNOWN")
             icon = (
@@ -173,10 +213,10 @@ class AgentGateTray:
             h_cnt = (feeds or {}).get("sha256_count", 0)
             ip_cnt = (feeds or {}).get("malicious_ip_count", 0)
             self.status_item.set_label(
-                f"AgentGate v1.1.1 · {verdict} ({h_cnt} hash / {ip_cnt} IP)"
+                f"AgentGate v{self.current_version} · {verdict} ({h_cnt} hash / {ip_cnt} IP)"
             )
         else:
-            self.status_item.set_label("AgentGate v1.1.1 · Cockpit offline")
+            self.status_item.set_label(f"AgentGate v{self.current_version} · Cockpit offline")
 
         alerts = api_get("/api/alerts")
         if isinstance(alerts, list):
@@ -215,7 +255,7 @@ class AgentGateTray:
         webbrowser.open(API_BASE)
 
     def update_feeds(self, _):
-        self.status_item.set_label("AgentGate v1.1.1 · Updating feeds...")
+        self.status_item.set_label(f"AgentGate v{self.current_version} · Updating feeds...")
         res = api_post("/api/feeds/update", {})
         if res and "sha256_count" in res:
             self.status_item.set_label(
