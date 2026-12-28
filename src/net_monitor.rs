@@ -12,6 +12,7 @@ use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::SystemTime;
 
 #[allow(dead_code)]
 const SUSPICIOUS_NET_COMMS: &[&str] = &[
@@ -69,12 +70,18 @@ pub fn decode_proc_ipv4(hex_addr: &str) -> Option<(Ipv4Addr, u16)> {
 }
 
 #[cfg(target_os = "linux")]
-fn build_inode_pid_map() -> HashMap<u64, (u32, String)> {
+fn build_inode_pid_map_filtered(needed: &HashSet<u64>) -> HashMap<u64, (u32, String)> {
     let mut map = HashMap::new();
+    if needed.is_empty() {
+        return map;
+    }
     let Ok(proc_entries) = fs::read_dir("/proc") else {
         return map;
     };
     for pe in proc_entries.flatten() {
+        if map.len() >= needed.len() {
+            break;
+        }
         let name = pe.file_name();
         let Some(pid_str) = name.to_str() else {
             continue;
@@ -86,17 +93,21 @@ fn build_inode_pid_map() -> HashMap<u64, (u32, String)> {
         let Ok(fds) = fs::read_dir(&fd_dir) else {
             continue;
         };
-        let comm = fs::read_to_string(pe.path().join("comm"))
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+        let mut comm_opt: Option<String> = None;
         for fe in fds.flatten() {
             if let Ok(link) = fs::read_link(fe.path()) {
                 let s = link.to_string_lossy();
                 if let Some(rest) = s.strip_prefix("socket:[")
                     && let Some(ino_str) = rest.strip_suffix(']')
                     && let Ok(ino) = ino_str.parse::<u64>()
+                    && needed.contains(&ino)
                 {
+                    let comm = comm_opt.get_or_insert_with(|| {
+                        fs::read_to_string(pe.path().join("comm"))
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string()
+                    });
                     map.insert(ino, (pid, comm.clone()));
                 }
             }
@@ -109,109 +120,185 @@ pub fn snapshot_path(home: &Path) -> PathBuf {
     home.join(".config/agentgate/live_net.json")
 }
 
-#[cfg(target_os = "linux")]
-pub fn collect_live_connections(home: &Path) -> Vec<LiveConnection> {
-    let pol = policy::load_policy(home);
-    let malicious_ips = feeds::load_malicious_ips(home);
-    let manual_blocked: HashSet<String> = pol.blocked_ips.iter().cloned().collect();
-    let trusted_net: HashSet<&str> = pol
-        .trusted_net_binaries
-        .iter()
-        .map(String::as_str)
-        .collect();
-    let inode_map = build_inode_pid_map();
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-
-    if let Ok(raw) = fs::read_to_string("/proc/net/tcp") {
-        for line in raw.lines().skip(1) {
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            if cols.len() < 10 {
-                continue;
-            }
-            let st_code = cols[3];
-            let state = match st_code {
-                "01" => "ESTABLISHED",
-                "02" => "SYN_SENT",
-                _ => continue,
-            };
-            let Some((ip, port)) = decode_proc_ipv4(cols[2]) else {
-                continue;
-            };
-            if ip.is_loopback() || ip.is_unspecified() || port == 0 {
-                continue;
-            }
-            let Ok(inode) = cols[9].parse::<u64>() else {
-                continue;
-            };
-            let Some((pid, comm)) = inode_map.get(&inode) else {
-                continue;
-            };
-            let ip_str = ip.to_string();
-            if !seen.insert((*pid, ip_str.clone(), port)) {
-                continue;
-            }
-
-            let lineage = proc_tree::inspect_pid(*pid);
-            let is_local_fake = is_local_or_fake_ip(ip);
-            let is_c2 =
-                !is_local_fake && (malicious_ips.contains(&ip) || manual_blocked.contains(&ip_str));
-            let explicitly_allowed = pol
-                .allowed_net_rules
-                .iter()
-                .any(|r| r.binary == *comm && r.target == ip_str);
-            let is_trusted_bin = trusted_net.contains(comm.as_str());
-            let is_suspicious_script = SUSPICIOUS_NET_COMMS.iter().any(|s| s == comm);
-
-            let status = if is_c2 {
-                "BLOCKED_C2"
-            } else if is_local_fake || explicitly_allowed || is_trusted_bin {
-                "ALLOWED"
-            } else if is_suspicious_script {
-                "PROMPT"
-            } else {
-                "OBSERVED"
-            }
-            .to_string();
-
-            out.push(LiveConnection {
-                pid: *pid,
-                comm: comm.clone(),
-                remote_ip: ip_str,
-                remote_port: port,
-                state: state.to_string(),
-                status,
-                ai_origin: lineage.ai_origin,
-                process_tree: lineage.summary,
-            });
-        }
-    }
-
-    out.sort_by(|a, b| {
-        let rank = |s: &str| match s {
-            "BLOCKED_C2" => 0,
-            "PROMPT" => 1,
-            "OBSERVED" => 2,
-            _ => 3,
-        };
-        rank(&a.status)
-            .cmp(&rank(&b.status))
-            .then(a.comm.cmp(&b.comm))
-    });
-
-    if let Ok(txt) = serde_json::to_string_pretty(&out) {
-        let p = snapshot_path(home);
-        if let Some(parent) = p.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(p, format!("{txt}\n"));
-    }
-    out
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn collect_live_connections(_home: &Path) -> Vec<LiveConnection> {
-    vec![]
+pub struct NetMonitorCache {
+    policy: policy::HipsPolicy,
+    policy_mtime: Option<SystemTime>,
+    malicious_ips: HashSet<Ipv4Addr>,
+    ip_feed_mtime: Option<SystemTime>,
+    #[cfg(target_os = "linux")]
+    inode_cache: HashMap<u64, (u32, String)>,
+    last_snapshot_json: String,
+}
+
+impl Default for NetMonitorCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NetMonitorCache {
+    pub fn new() -> Self {
+        Self {
+            policy: policy::HipsPolicy::default(),
+            policy_mtime: None,
+            malicious_ips: HashSet::new(),
+            ip_feed_mtime: None,
+            #[cfg(target_os = "linux")]
+            inode_cache: HashMap::new(),
+            last_snapshot_json: String::new(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn refresh_sources(&mut self, home: &Path) {
+        let pol_path = policy::policy_path(home);
+        let pol_m = file_mtime(&pol_path);
+        if pol_m != self.policy_mtime {
+            self.policy = policy::load_policy(home);
+            self.policy_mtime = pol_m;
+        }
+        let ip_path = feeds::ip_feed_path(home);
+        let ip_m = file_mtime(&ip_path);
+        if ip_m != self.ip_feed_mtime {
+            self.malicious_ips = feeds::load_malicious_ips(home);
+            self.ip_feed_mtime = ip_m;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn collect_live_connections_cached(&mut self, home: &Path) -> Vec<LiveConnection> {
+        self.refresh_sources(home);
+        let manual_blocked: HashSet<String> = self.policy.blocked_ips.iter().cloned().collect();
+        let trusted_net: HashSet<&str> = self
+            .policy
+            .trusted_net_binaries
+            .iter()
+            .map(String::as_str)
+            .collect();
+
+        let mut raw_entries: Vec<(Ipv4Addr, u16, &'static str, u64)> = Vec::new();
+        let mut needed_inodes: HashSet<u64> = HashSet::new();
+        if let Ok(raw) = fs::read_to_string("/proc/net/tcp") {
+            for line in raw.lines().skip(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() < 10 {
+                    continue;
+                }
+                let state = match cols[3] {
+                    "01" => "ESTABLISHED",
+                    "02" => "SYN_SENT",
+                    _ => continue,
+                };
+                let Some((ip, port)) = decode_proc_ipv4(cols[2]) else {
+                    continue;
+                };
+                if ip.is_loopback() || ip.is_unspecified() || port == 0 {
+                    continue;
+                }
+                let Ok(inode) = cols[9].parse::<u64>() else {
+                    continue;
+                };
+                needed_inodes.insert(inode);
+                raw_entries.push((ip, port, state, inode));
+            }
+        }
+
+        let mut out = Vec::new();
+        if !raw_entries.is_empty() {
+            self.inode_cache
+                .retain(|ino, _| needed_inodes.contains(ino));
+            let missing: HashSet<u64> = needed_inodes
+                .iter()
+                .copied()
+                .filter(|ino| !self.inode_cache.contains_key(ino))
+                .collect();
+            if !missing.is_empty() {
+                self.inode_cache
+                    .extend(build_inode_pid_map_filtered(&missing));
+            }
+            let mut seen = HashSet::new();
+            for (ip, port, state, inode) in raw_entries {
+                let Some((pid, comm)) = self.inode_cache.get(&inode) else {
+                    continue;
+                };
+                let ip_str = ip.to_string();
+                if !seen.insert((*pid, ip_str.clone(), port)) {
+                    continue;
+                }
+
+                let lineage = proc_tree::inspect_pid(*pid);
+                let is_local_fake = is_local_or_fake_ip(ip);
+                let is_c2 = !is_local_fake
+                    && (self.malicious_ips.contains(&ip) || manual_blocked.contains(&ip_str));
+                let explicitly_allowed = self
+                    .policy
+                    .allowed_net_rules
+                    .iter()
+                    .any(|r| r.binary == *comm && r.target == ip_str);
+                let is_trusted_bin = trusted_net.contains(comm.as_str());
+                let is_suspicious_script = SUSPICIOUS_NET_COMMS.iter().any(|s| s == comm);
+
+                let status = if is_c2 {
+                    "BLOCKED_C2"
+                } else if is_local_fake || explicitly_allowed || is_trusted_bin {
+                    "ALLOWED"
+                } else if is_suspicious_script {
+                    "PROMPT"
+                } else {
+                    "OBSERVED"
+                }
+                .to_string();
+
+                out.push(LiveConnection {
+                    pid: *pid,
+                    comm: comm.clone(),
+                    remote_ip: ip_str,
+                    remote_port: port,
+                    state: state.to_string(),
+                    status,
+                    ai_origin: lineage.ai_origin,
+                    process_tree: lineage.summary,
+                });
+            }
+        }
+
+        out.sort_by(|a, b| {
+            let rank = |s: &str| match s {
+                "BLOCKED_C2" => 0,
+                "PROMPT" => 1,
+                "OBSERVED" => 2,
+                _ => 3,
+            };
+            rank(&a.status)
+                .cmp(&rank(&b.status))
+                .then(a.comm.cmp(&b.comm))
+        });
+
+        if let Ok(txt) = serde_json::to_string_pretty(&out)
+            && txt != self.last_snapshot_json
+        {
+            let p = snapshot_path(home);
+            if let Some(parent) = p.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(p, format!("{txt}\n"));
+            self.last_snapshot_json = txt;
+        }
+        out
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn collect_live_connections_cached(&mut self, _home: &Path) -> Vec<LiveConnection> {
+        vec![]
+    }
+}
+
+pub fn collect_live_connections(home: &Path) -> Vec<LiveConnection> {
+    NetMonitorCache::new().collect_live_connections_cached(home)
 }
 
 pub fn is_safe_to_kill(pid: u32, comm: &str) -> Result<(), String> {

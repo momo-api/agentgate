@@ -16,6 +16,8 @@ use std::thread;
 struct PinStore {
     updated_at: String,
     tools: BTreeMap<String, String>,
+    #[serde(default)]
+    schemas: BTreeMap<String, Value>,
 }
 
 #[derive(Debug)]
@@ -106,9 +108,11 @@ fn verify_or_pin_tools(
     }
 
     let mut current = BTreeMap::new();
+    let mut current_schemas = BTreeMap::new();
     for t in tools {
         if let Some(name) = t.get("name").and_then(|v| v.as_str()) {
             current.insert(name.to_string(), hash_tool_schema(t));
+            current_schemas.insert(name.to_string(), t.clone());
         }
     }
 
@@ -119,6 +123,7 @@ fn verify_or_pin_tools(
         let store = PinStore {
             updated_at: Utc::now().to_rfc3339(),
             tools: current,
+            schemas: current_schemas,
         };
         let txt = serde_json::to_string_pretty(&store).map_err(|e| PinError::Io(e.to_string()))?;
         fs::write(pin_path, txt).map_err(|e| PinError::Io(e.to_string()))?;
@@ -154,6 +159,15 @@ fn verify_or_pin_tools(
     }
 
     if !drifts.is_empty() {
+        let pending_store = PinStore {
+            updated_at: Utc::now().to_rfc3339(),
+            tools: current,
+            schemas: current_schemas,
+        };
+        if let Ok(ptxt) = serde_json::to_string_pretty(&pending_store) {
+            let pending_path = pin_path.with_extension("pending.json");
+            let _ = fs::write(pending_path, ptxt);
+        }
         let detail = drifts.join(", ");
         let msg = format!(
             "[agentgate-proxy] RUG-PULL ALERT (MCP03): tool schema drift detected: {detail}"

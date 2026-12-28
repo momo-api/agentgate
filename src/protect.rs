@@ -16,6 +16,8 @@ pub struct McpServerStatus {
     pub transport: String, // stdio | remote-http
     pub status: String,    // PROTECTED | UNPROTECTED | REMOTE
     pub command: String,
+    pub pin_name: String,
+    pub has_pending_drift: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -162,6 +164,8 @@ pub fn collect_protect_status(home: &Path) -> ProtectReport {
                     transport: "remote-http".to_string(),
                     status: "REMOTE".to_string(),
                     command: url.to_string(),
+                    pin_name: String::new(),
+                    has_pending_drift: false,
                 });
                 continue;
             }
@@ -171,6 +175,14 @@ pub fn collect_protect_status(home: &Path) -> ProtectReport {
                 .unwrap_or("")
                 .to_string();
             let wrapped = is_wrapped_by_agentgate(obj);
+            let pin_name = format!(
+                "{}_{}",
+                sanitize_pin_segment(spec.client),
+                sanitize_pin_segment(name)
+            );
+            let has_pending_drift = config::default_pins_dir(home)
+                .join(format!("{pin_name}.pending.json"))
+                .exists();
             servers.push(McpServerStatus {
                 client: spec.client.to_string(),
                 config_path: spec.path.display().to_string(),
@@ -182,6 +194,8 @@ pub fn collect_protect_status(home: &Path) -> ProtectReport {
                     "UNPROTECTED".to_string()
                 },
                 command: cmd,
+                pin_name,
+                has_pending_drift,
             });
         }
     }
@@ -203,6 +217,8 @@ pub fn collect_protect_status(home: &Path) -> ProtectReport {
                         transport: "remote-http".to_string(),
                         status: "REMOTE".to_string(),
                         command: url.to_string(),
+                        pin_name: String::new(),
+                        has_pending_drift: false,
                     });
                 } else {
                     let cmd = t.get("command").and_then(|v| v.as_str()).unwrap_or("");
@@ -212,6 +228,10 @@ pub fn collect_protect_status(home: &Path) -> ProtectReport {
                         .and_then(|a| a.first())
                         .and_then(|v| v.as_str());
                     let wrapped = is_wrapped_cmd(cmd, first_arg);
+                    let pin_name = format!("codex_{}", sanitize_pin_segment(name));
+                    let has_pending_drift = config::default_pins_dir(home)
+                        .join(format!("{pin_name}.pending.json"))
+                        .exists();
                     servers.push(McpServerStatus {
                         client: "codex".to_string(),
                         config_path: codex_path.display().to_string(),
@@ -223,6 +243,8 @@ pub fn collect_protect_status(home: &Path) -> ProtectReport {
                             "UNPROTECTED".to_string()
                         },
                         command: cmd.to_string(),
+                        pin_name,
+                        has_pending_drift,
                     });
                 }
             }
@@ -570,14 +592,103 @@ pub fn revert_protect(home: &Path, client_filter: Option<&str>) -> Result<usize,
     Ok(reverted_total)
 }
 
+pub fn repin_server(home: &Path, target: &str) -> Result<Vec<String>, String> {
+    use std::io::Write;
+    let t = target.trim();
+    if t.is_empty() {
+        return Err("Re-pin target cannot be empty".to_string());
+    }
+    let pins_dir = config::default_pins_dir(home);
+    let mut removed = Vec::new();
+    if pins_dir.is_dir()
+        && let Ok(entries) = fs::read_dir(&pins_dir)
+    {
+        for e in entries.flatten() {
+            let p = e.path();
+            let fname = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            if !fname.ends_with(".json") || fname.ends_with(".pending.json") {
+                continue;
+            }
+            let stem = fname.trim_end_matches(".json");
+            let matched = t == "all" || stem == t || stem.ends_with(&format!("_{t}"));
+            if matched {
+                let _ = fs::remove_file(&p);
+                let _ = fs::remove_file(pins_dir.join(format!("{stem}.pending.json")));
+                removed.push(stem.to_string());
+            }
+        }
+    }
+    if removed.is_empty() {
+        return Err(format!("No matching MCP pin found for '{t}'"));
+    }
+    removed.sort();
+    let log_path = home.join(".config/agentgate/audit.jsonl");
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
+        let ev = serde_json::json!({
+            "ts": Utc::now().to_rfc3339(),
+            "severity": "INFO",
+            "event": "schema_repinned",
+            "server": removed.join(","),
+            "detail": "Pin cleared by user; next tools/list will re-pin current schema"
+        });
+        let _ = writeln!(f, "{ev}");
+    }
+    Ok(removed)
+}
+
+pub fn read_pin_diff(home: &Path, pin_name: &str) -> Result<(String, String), String> {
+    let clean = sanitize_pin_segment(pin_name.trim());
+    let pins_dir = config::default_pins_dir(home);
+    let old_path = pins_dir.join(format!("{clean}.json"));
+    let new_path = pins_dir.join(format!("{clean}.pending.json"));
+    let old_s = fs::read_to_string(&old_path)
+        .map_err(|_| format!("Pinned schema not found: {}", old_path.display()))?;
+    let new_s = fs::read_to_string(&new_path).map_err(|_| {
+        format!("No pending drift snapshot found for '{clean}' yet. Trigger tools/list once first.")
+    })?;
+    Ok((old_s, new_s))
+}
+
 pub fn run_protect(
     apply: bool,
     revert: bool,
+    repin: Option<&str>,
     client_filter: Option<&str>,
     exclude_csv: Option<&str>,
     json_out: bool,
 ) -> ExitCode {
     let home = config::home_dir();
+    if let Some(target) = repin {
+        return match repin_server(&home, target) {
+            Ok(list) => {
+                if json_out {
+                    println!("{}", serde_json::json!({"ok": true, "repinned": list}));
+                } else {
+                    println!(
+                        "{} Cleared pin(s) for re-trust on next tools/list: {}",
+                        "OK:".green().bold(),
+                        list.join(", ")
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{} {e}", "ERROR:".red().bold());
+                ExitCode::from(2)
+            }
+        };
+    }
     if apply && revert {
         eprintln!(
             "{} Choose either --apply or --revert, not both.",
@@ -775,5 +886,21 @@ url = "https://mcp.example.com/sse"
         let st2 = collect_protect_status(home);
         assert_eq!(st2.unprotected_count, 1);
         assert_eq!(st2.protected_count, 0);
+    }
+
+    #[test]
+    fn repin_server_clears_pin_and_pending_diff() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let pins = config::default_pins_dir(home);
+        fs::create_dir_all(&pins).unwrap();
+        fs::write(pins.join("claude-code_demo.json"), "{}").unwrap();
+        fs::write(pins.join("claude-code_demo.pending.json"), "{}").unwrap();
+
+        let repinned = repin_server(home, "claude-code_demo").unwrap();
+        assert_eq!(repinned, vec!["claude-code_demo"]);
+        assert!(!pins.join("claude-code_demo.json").exists());
+        assert!(!pins.join("claude-code_demo.pending.json").exists());
+        assert!(repin_server(home, "nonexistent").is_err());
     }
 }

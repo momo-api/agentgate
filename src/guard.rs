@@ -144,6 +144,17 @@ fn is_ignored_path(path: &Path, vault: &Path) -> bool {
         || s.contains("/node_modules/")
         || s.contains("/target/")
         || s.contains("/.config/agentgate/")
+        || s.contains("/.claude/projects/")
+        || s.contains("/.claude/sessions/")
+        || s.contains("/.claude/todos/")
+        || s.contains("/.claude/debug/")
+        || s.contains("/.claude/shell-snapshots/")
+        || s.contains("/.claude/file-history/")
+        || s.contains("/.claude/statsig/")
+        || s.contains("/.claude/cache/")
+        || s.ends_with("/.claude/.last-cleanup")
+        || s.contains("/.gemini/config/cache/")
+        || s.contains("/.gemini/antigravity/brain/")
     {
         return true;
     }
@@ -156,6 +167,8 @@ fn is_ignored_path(path: &Path, vault: &Path) -> bool {
         || name.ends_with(".part")
         || name.ends_with(".crdownload")
         || name.ends_with(".swp")
+        || name.ends_with(".jsonl")
+        || name.ends_with(".log")
         || name.starts_with(".#")
         || name.ends_with('~')
 }
@@ -219,14 +232,15 @@ fn run_user_guard() -> ExitCode {
         eprintln!("[agentgate-guard] No watch directories exist yet.");
     }
 
-    // Background outbound network monitor (user-space, zero sudo required)
+    // Background outbound network monitor (user-space, cached, low CPU)
     let net_home = home.clone();
     std::thread::spawn(move || {
         const NET_ALERT_COOLDOWN: Duration = Duration::from_secs(600);
         let mut seen_conns: HashMap<(String, String), Instant> = HashMap::new();
+        let mut net_cache = net_monitor::NetMonitorCache::new();
         loop {
             let pol = policy::load_policy(&net_home);
-            let conns = net_monitor::collect_live_connections(&net_home);
+            let conns = net_cache.collect_live_connections_cached(&net_home);
             let now = Instant::now();
             for c in conns {
                 if c.status == "BLOCKED_C2" || (pol.net_prompt_unknown && c.status == "PROMPT") {
@@ -279,10 +293,11 @@ fn run_user_guard() -> ExitCode {
             if seen_conns.len() > 2000 {
                 seen_conns.retain(|_, ts| now.duration_since(*ts) < NET_ALERT_COOLDOWN);
             }
-            std::thread::sleep(Duration::from_secs(2));
+            std::thread::sleep(Duration::from_secs(5));
         }
     });
 
+    let mut engine = scanner::ScanEngine::load(&home, None, None).ok();
     let mut last_seen: HashMap<PathBuf, Instant> = HashMap::new();
     for res in rx {
         let Ok(ev) = res else { continue };
@@ -317,7 +332,14 @@ fn run_user_guard() -> ExitCode {
                 continue;
             }
 
-            if let Ok(report) = scanner::scan_path_full(&path, None, None, None, false)
+            let report_opt = match engine.as_mut() {
+                Some(eng) => {
+                    eng.reload_if_changed(&home);
+                    eng.scan_path(&path, None, false).ok()
+                }
+                None => scanner::scan_path_full(&path, None, None, None, false).ok(),
+            };
+            if let Some(report) = report_opt
                 && report.verdict == "BLOCK"
                 && let Some(top) = report.findings.first()
             {

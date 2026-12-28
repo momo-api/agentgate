@@ -11,6 +11,8 @@ pub struct AiScanConfig {
     pub url: String,
     pub model: String,
     pub api_key: String,
+    pub provider: String, // "openai" | "typesafe"
+    pub escalate_model: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -18,6 +20,10 @@ pub struct AgentGateConfig {
     pub ai_url: Option<String>,
     pub ai_model: Option<String>,
     pub ai_key: Option<String>,
+    #[serde(default)]
+    pub ai_provider: Option<String>,
+    #[serde(default)]
+    pub ai_escalate_model: Option<String>,
     pub rules_dir: Option<PathBuf>,
     pub audit_log: Option<PathBuf>,
     pub ui_port: Option<u16>,
@@ -86,14 +92,39 @@ pub fn resolve_ai_config_with(
         .or(env_model)
         .or_else(|| file_cfg.ai_model.clone())
         .unwrap_or_else(|| DEFAULT_AI_MODEL.to_string());
+    let provider = std::env::var("AGENTGATE_AI_PROVIDER")
+        .ok()
+        .or_else(|| file_cfg.ai_provider.clone())
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if url.contains("typesafe.ai") {
+                "typesafe".to_string()
+            } else {
+                "openai".to_string()
+            }
+        });
+    let ts_key = if provider == "typesafe" {
+        std::env::var("TYPESAFE_API_KEY").ok()
+    } else {
+        None
+    };
     let api_key = cli_key
         .or(env_key)
         .or_else(|| file_cfg.ai_key.clone())
+        .or(ts_key)
         .unwrap_or_else(|| DEFAULT_AI_KEY.to_string());
+    let escalate_model = std::env::var("AGENTGATE_AI_ESCALATE_MODEL")
+        .ok()
+        .or_else(|| file_cfg.ai_escalate_model.clone())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     AiScanConfig {
         url,
         model,
         api_key,
+        provider,
+        escalate_model,
     }
 }
 

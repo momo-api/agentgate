@@ -1,3 +1,4 @@
+mod ai_judge;
 mod audit;
 mod config;
 mod daemon;
@@ -111,6 +112,8 @@ enum Commands {
         status: bool,
         #[arg(long)]
         client: Option<String>,
+        #[arg(long)]
+        repin: Option<String>,
         #[arg(long)]
         exclude: Option<String>,
         #[arg(long)]
@@ -326,9 +329,17 @@ fn main() -> ExitCode {
             revert,
             status: _,
             client,
+            repin,
             exclude,
             json,
-        } => protect::run_protect(apply, revert, client.as_deref(), exclude.as_deref(), json),
+        } => protect::run_protect(
+            apply,
+            revert,
+            repin.as_deref(),
+            client.as_deref(),
+            exclude.as_deref(),
+            json,
+        ),
         Commands::Rules { action } => match action {
             RulesAction::List { json } => rules::run_rules_list(json),
             RulesAction::Validate { path } => rules::run_rules_validate(&path),
