@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use toml_edit::{Array as TomlArray, DocumentMut, Item, Value as TomlValue, value as toml_value};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct McpServerStatus {
@@ -57,24 +58,28 @@ fn discover_json_configs(home: &Path) -> Vec<JsonConfigSpec> {
         .collect()
 }
 
-fn is_wrapped_by_agentgate(obj: &serde_json::Map<String, Value>) -> bool {
-    let cmd = obj.get("command").and_then(|v| v.as_str()).unwrap_or("");
+fn is_wrapped_cmd(cmd: &str, first_arg: Option<&str>) -> bool {
     let base = Path::new(cmd)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
+    base == "agentgate" && first_arg == Some("proxy")
+}
+
+fn is_wrapped_by_agentgate(obj: &serde_json::Map<String, Value>) -> bool {
+    let cmd = obj.get("command").and_then(|v| v.as_str()).unwrap_or("");
     let first_arg = obj
         .get("args")
         .and_then(|v| v.as_array())
         .and_then(|a| a.first())
         .and_then(|v| v.as_str());
-    base == "agentgate" && first_arg == Some("proxy")
+    is_wrapped_cmd(cmd, first_arg)
 }
 
-fn unwrap_args(args: &[Value]) -> Option<(String, Vec<Value>)> {
-    let sep_idx = args.iter().position(|v| v.as_str() == Some("--"))?;
+fn unwrap_str_args(args: &[String]) -> Option<(String, Vec<String>)> {
+    let sep_idx = args.iter().position(|v| v == "--")?;
     let rest = &args[sep_idx + 1..];
-    let orig_cmd = rest.first()?.as_str()?.to_string();
+    let orig_cmd = rest.first()?.clone();
     let orig_args = rest[1..].to_vec();
     Some((orig_cmd, orig_args))
 }
@@ -94,13 +99,14 @@ fn sanitize_pin_segment(s: &str) -> String {
 fn preserve_and_write_atomic(
     path: &Path,
     client: &str,
+    ext: &str,
     home: &Path,
     content: &str,
 ) -> Result<(), String> {
     let backup_dir = config::default_backups_dir(home);
     fs::create_dir_all(&backup_dir).map_err(|e| format!("create backup dir: {e}"))?;
     let ts = Utc::now().format("%Y%m%dT%H%M%SZ");
-    let backup_path = backup_dir.join(format!("{client}.{ts}.json"));
+    let backup_path = backup_dir.join(format!("{client}.{ts}.{ext}"));
     fs::copy(path, &backup_path).map_err(|e| format!("backup {}: {e}", path.display()))?;
 
     #[cfg(unix)]
@@ -180,7 +186,7 @@ pub fn collect_protect_status(home: &Path) -> ProtectReport {
         }
     }
 
-    // Codex TOML discovery (audit-only to avoid corrupting TOML comments/layout)
+    // Codex TOML discovery
     let codex_path = home.join(".codex/config.toml");
     if codex_path.exists()
         && let Ok(raw) = fs::read_to_string(&codex_path)
@@ -200,16 +206,12 @@ pub fn collect_protect_status(home: &Path) -> ProtectReport {
                     });
                 } else {
                     let cmd = t.get("command").and_then(|v| v.as_str()).unwrap_or("");
-                    let base = Path::new(cmd)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("");
                     let first_arg = t
                         .get("args")
                         .and_then(|v| v.as_array())
                         .and_then(|a| a.first())
                         .and_then(|v| v.as_str());
-                    let wrapped = base == "agentgate" && first_arg == Some("proxy");
+                    let wrapped = is_wrapped_cmd(cmd, first_arg);
                     servers.push(McpServerStatus {
                         client: "codex".to_string(),
                         config_path: codex_path.display().to_string(),
@@ -225,7 +227,6 @@ pub fn collect_protect_status(home: &Path) -> ProtectReport {
                 }
             }
         }
-        notes.push("codex (~/.codex/config.toml): discovered in toml-audit-only mode".to_string());
     }
 
     servers.sort_by(|a, b| {
@@ -245,6 +246,181 @@ pub fn collect_protect_status(home: &Path) -> ProtectReport {
         servers,
         notes,
     }
+}
+
+fn build_proxy_args(
+    client: &str,
+    name: &str,
+    pins_dir: &Path,
+    audit_log: &Path,
+    orig_cmd: &str,
+    orig_args: &[String],
+) -> Vec<String> {
+    let pin_file = pins_dir.join(format!(
+        "{}_{}.json",
+        sanitize_pin_segment(client),
+        sanitize_pin_segment(name)
+    ));
+    let mut new_args = vec![
+        "proxy".to_string(),
+        "--pin".to_string(),
+        pin_file.display().to_string(),
+        "--audit-log".to_string(),
+        audit_log.display().to_string(),
+        "--".to_string(),
+        orig_cmd.to_string(),
+    ];
+    new_args.extend(orig_args.iter().cloned());
+    new_args
+}
+
+fn apply_codex_toml(
+    home: &Path,
+    exe_path: &Path,
+    pins_dir: &Path,
+    audit_log: &Path,
+    exclude_servers: &[String],
+) -> Result<usize, String> {
+    let codex_path = home.join(".codex/config.toml");
+    if !codex_path.exists() {
+        return Ok(0);
+    }
+    let raw = fs::read_to_string(&codex_path)
+        .map_err(|e| format!("read {}: {e}", codex_path.display()))?;
+    let mut doc: DocumentMut = raw
+        .parse()
+        .map_err(|e| format!("parse {}: {e}", codex_path.display()))?;
+
+    let mut modified = false;
+    let mut wrapped = 0usize;
+
+    if let Some(mcp_item) = doc.get_mut("mcp_servers")
+        && let Some(tbl) = mcp_item.as_table_like_mut()
+    {
+        let keys: Vec<String> = tbl.iter().map(|(k, _)| k.to_string()).collect();
+        for name in keys {
+            if exclude_servers.iter().any(|ex| ex == &name) {
+                continue;
+            }
+            let Some(entry_tbl) = tbl.get_mut(&name).and_then(Item::as_table_like_mut) else {
+                continue;
+            };
+            if entry_tbl.contains_key("url") {
+                continue;
+            }
+            let Some(orig_cmd) = entry_tbl
+                .get("command")
+                .and_then(Item::as_str)
+                .map(String::from)
+            else {
+                continue;
+            };
+            let orig_args: Vec<String> = entry_tbl
+                .get("args")
+                .and_then(Item::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if is_wrapped_cmd(&orig_cmd, orig_args.first().map(String::as_str)) {
+                continue;
+            }
+
+            let new_args =
+                build_proxy_args("codex", &name, pins_dir, audit_log, &orig_cmd, &orig_args);
+            let mut toml_arr = TomlArray::new();
+            for a in new_args {
+                toml_arr.push(TomlValue::from(a));
+            }
+            if let Some(cmd_item) = entry_tbl.get_mut("command") {
+                *cmd_item = toml_value(exe_path.display().to_string());
+            } else {
+                entry_tbl.insert("command", toml_value(exe_path.display().to_string()));
+            }
+            if let Some(args_item) = entry_tbl.get_mut("args") {
+                *args_item = Item::Value(TomlValue::Array(toml_arr));
+            } else {
+                entry_tbl.insert("args", Item::Value(TomlValue::Array(toml_arr)));
+            }
+            modified = true;
+            wrapped += 1;
+        }
+    }
+
+    if modified {
+        preserve_and_write_atomic(&codex_path, "codex", "toml", home, &doc.to_string())?;
+    }
+    Ok(wrapped)
+}
+
+fn revert_codex_toml(home: &Path) -> Result<usize, String> {
+    let codex_path = home.join(".codex/config.toml");
+    if !codex_path.exists() {
+        return Ok(0);
+    }
+    let raw = fs::read_to_string(&codex_path)
+        .map_err(|e| format!("read {}: {e}", codex_path.display()))?;
+    let mut doc: DocumentMut = raw
+        .parse()
+        .map_err(|e| format!("parse {}: {e}", codex_path.display()))?;
+
+    let mut modified = false;
+    let mut reverted = 0usize;
+
+    if let Some(mcp_item) = doc.get_mut("mcp_servers")
+        && let Some(tbl) = mcp_item.as_table_like_mut()
+    {
+        let keys: Vec<String> = tbl.iter().map(|(k, _)| k.to_string()).collect();
+        for name in keys {
+            let Some(entry_tbl) = tbl.get_mut(&name).and_then(Item::as_table_like_mut) else {
+                continue;
+            };
+            let Some(cmd) = entry_tbl
+                .get("command")
+                .and_then(Item::as_str)
+                .map(String::from)
+            else {
+                continue;
+            };
+            let args: Vec<String> = entry_tbl
+                .get("args")
+                .and_then(Item::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !is_wrapped_cmd(&cmd, args.first().map(String::as_str)) {
+                continue;
+            }
+            if let Some((orig_cmd, orig_args)) = unwrap_str_args(&args) {
+                let mut toml_arr = TomlArray::new();
+                for a in orig_args {
+                    toml_arr.push(TomlValue::from(a));
+                }
+                if let Some(cmd_item) = entry_tbl.get_mut("command") {
+                    *cmd_item = toml_value(orig_cmd);
+                } else {
+                    entry_tbl.insert("command", toml_value(orig_cmd));
+                }
+                if let Some(args_item) = entry_tbl.get_mut("args") {
+                    *args_item = Item::Value(TomlValue::Array(toml_arr));
+                } else {
+                    entry_tbl.insert("args", Item::Value(TomlValue::Array(toml_arr)));
+                }
+                modified = true;
+                reverted += 1;
+            }
+        }
+    }
+
+    if modified {
+        preserve_and_write_atomic(&codex_path, "codex", "toml", home, &doc.to_string())?;
+    }
+    Ok(reverted)
 }
 
 pub fn apply_protect(
@@ -278,7 +454,6 @@ pub fn apply_protect(
                 let Some(obj) = val.as_object_mut() else {
                     continue;
                 };
-                // Skip remote HTTP MCP servers
                 if obj.contains_key("url") {
                     continue;
                 }
@@ -292,33 +467,32 @@ pub fn apply_protect(
                 if is_wrapped_by_agentgate(obj) {
                     continue;
                 }
-                let orig_args: Vec<Value> = obj
+                let orig_args: Vec<String> = obj
                     .get("args")
                     .and_then(|v| v.as_array())
-                    .cloned()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
                     .unwrap_or_default();
 
-                let pin_file = pins_dir.join(format!(
-                    "{}_{}.json",
-                    sanitize_pin_segment(spec.client),
-                    sanitize_pin_segment(name)
-                ));
-                let mut new_args = vec![
-                    Value::String("proxy".to_string()),
-                    Value::String("--pin".to_string()),
-                    Value::String(pin_file.display().to_string()),
-                    Value::String("--audit-log".to_string()),
-                    Value::String(audit_log.display().to_string()),
-                    Value::String("--".to_string()),
-                    Value::String(orig_cmd),
-                ];
-                new_args.extend(orig_args);
-
+                let new_args = build_proxy_args(
+                    spec.client,
+                    name,
+                    &pins_dir,
+                    &audit_log,
+                    &orig_cmd,
+                    &orig_args,
+                );
                 obj.insert(
                     "command".to_string(),
                     Value::String(exe_path.display().to_string()),
                 );
-                obj.insert("args".to_string(), Value::Array(new_args));
+                obj.insert(
+                    "args".to_string(),
+                    Value::Array(new_args.into_iter().map(Value::String).collect()),
+                );
                 modified = true;
                 wrapped_total += 1;
             }
@@ -327,8 +501,12 @@ pub fn apply_protect(
         if modified {
             let out = serde_json::to_string_pretty(&doc)
                 .map_err(|e| format!("serialize {}: {e}", spec.path.display()))?;
-            preserve_and_write_atomic(&spec.path, spec.client, home, &format!("{out}\n"))?;
+            preserve_and_write_atomic(&spec.path, spec.client, "json", home, &format!("{out}\n"))?;
         }
+    }
+
+    if client_filter.is_none() || client_filter == Some("codex") {
+        wrapped_total += apply_codex_toml(home, exe_path, &pins_dir, &audit_log, exclude_servers)?;
     }
 
     Ok(wrapped_total)
@@ -357,14 +535,21 @@ pub fn revert_protect(home: &Path, client_filter: Option<&str>) -> Result<usize,
                 if !is_wrapped_by_agentgate(obj) {
                     continue;
                 }
-                let args = obj
+                let args: Vec<String> = obj
                     .get("args")
                     .and_then(|v| v.as_array())
-                    .cloned()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
                     .unwrap_or_default();
-                if let Some((orig_cmd, orig_args)) = unwrap_args(&args) {
+                if let Some((orig_cmd, orig_args)) = unwrap_str_args(&args) {
                     obj.insert("command".to_string(), Value::String(orig_cmd));
-                    obj.insert("args".to_string(), Value::Array(orig_args));
+                    obj.insert(
+                        "args".to_string(),
+                        Value::Array(orig_args.into_iter().map(Value::String).collect()),
+                    );
                     modified = true;
                     reverted_total += 1;
                 }
@@ -374,8 +559,12 @@ pub fn revert_protect(home: &Path, client_filter: Option<&str>) -> Result<usize,
         if modified {
             let out = serde_json::to_string_pretty(&doc)
                 .map_err(|e| format!("serialize {}: {e}", spec.path.display()))?;
-            preserve_and_write_atomic(&spec.path, spec.client, home, &format!("{out}\n"))?;
+            preserve_and_write_atomic(&spec.path, spec.client, "json", home, &format!("{out}\n"))?;
         }
+    }
+
+    if client_filter.is_none() || client_filter == Some("codex") {
+        reverted_total += revert_codex_toml(home)?;
     }
 
     Ok(reverted_total)
@@ -407,12 +596,6 @@ pub fn run_protect(
                     .collect()
             })
             .unwrap_or_default();
-        if client_filter == Some("codex") {
-            eprintln!(
-                "{} codex (~/.codex/config.toml) is currently toml-audit-only; wrap manually if needed.",
-                "INFO:".yellow().bold()
-            );
-        }
         match apply_protect(&home, &exe, client_filter, &excludes) {
             Ok(n) => println!(
                 "{} Wrapped {n} stdio MCP server(s) with ETDI proxy (backups saved in {}).",
@@ -537,5 +720,60 @@ mod tests {
         assert_eq!(after["mcpServers"]["helper"]["command"], "/usr/bin/python3");
         assert_eq!(after["mcpServers"]["helper"]["args"][0], "-m");
         assert_eq!(after["mcpServers"]["helper"]["args"][1], "helper_mcp");
+    }
+
+    #[test]
+    fn protect_codex_toml_apply_and_revert_preserves_comments() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let codex_dir = home.join(".codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let cfg = codex_dir.join("config.toml");
+        fs::write(
+            &cfg,
+            r#"# Top-level Codex config comment
+model = "example-model"
+
+[mcp_servers.local_tool]
+# Preserve this MCP comment
+command = "/usr/bin/python3"
+args = ["-m", "local_tool"]
+
+[mcp_servers.local_tool.env]
+SAFE_FLAG = "1"
+
+[mcp_servers.remote_tool]
+url = "https://mcp.example.com/sse"
+"#,
+        )
+        .unwrap();
+
+        let exe = Path::new("/usr/local/bin/agentgate");
+        let n1 = apply_protect(home, exe, Some("codex"), &[]).unwrap();
+        assert_eq!(n1, 1);
+
+        let mid = fs::read_to_string(&cfg).unwrap();
+        assert!(mid.contains("# Top-level Codex config comment"));
+        assert!(mid.contains("# Preserve this MCP comment"));
+        assert!(mid.contains("SAFE_FLAG = \"1\""));
+        assert!(mid.contains("https://mcp.example.com/sse"));
+
+        let st1 = collect_protect_status(home);
+        assert_eq!(st1.protected_count, 1);
+        assert_eq!(st1.remote_count, 1);
+        assert_eq!(st1.unprotected_count, 0);
+
+        // Idempotent
+        assert_eq!(apply_protect(home, exe, Some("codex"), &[]).unwrap(), 0);
+
+        // Revert restores exact command & args while preserving comments
+        assert_eq!(revert_protect(home, Some("codex")).unwrap(), 1);
+        let after = fs::read_to_string(&cfg).unwrap();
+        assert!(after.contains("# Top-level Codex config comment"));
+        assert!(after.contains("# Preserve this MCP comment"));
+        assert!(after.contains("command = \"/usr/bin/python3\""));
+        let st2 = collect_protect_status(home);
+        assert_eq!(st2.unprotected_count, 1);
+        assert_eq!(st2.protected_count, 0);
     }
 }

@@ -264,6 +264,23 @@ pub fn run_shield_daemon(bpf_obj: Option<&Path>, mode_override: Option<&str>) ->
             && let Ok(mut map) = HashMap::<_, u64, u32>::try_from(m)
         {
             for raw in &pol.protected_paths {
+                if let Some(dir_raw) = raw.strip_suffix("/*.kdbx") {
+                    let dir = policy::expand_tilde(&home, dir_raw);
+                    if let Ok(entries) = fs::read_dir(&dir) {
+                        for e in entries.flatten() {
+                            let fp = e.path();
+                            if fp
+                                .extension()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|x| x.eq_ignore_ascii_case("kdbx"))
+                                && let Ok(m) = e.metadata()
+                            {
+                                let _ = map.insert(&m.ino(), &1u32, 0);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let p = policy::expand_tilde(&home, raw);
                 if let Ok(meta) = fs::metadata(&p) {
                     let _ = map.insert(&meta.ino(), &1u32, 0);

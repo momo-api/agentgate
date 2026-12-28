@@ -93,7 +93,9 @@ static __always_inline void emit_event(
 }
 
 SEC("lsm/file_open")
-int agentgate_file_open(struct file *file, int ret) {
+int agentgate_file_open(unsigned long long *ctx) {
+    struct file *file = (struct file *)(unsigned long)ctx[0];
+    int ret = (int)ctx[1];
     if (ret != 0 || !file)
         return ret;
 
@@ -138,7 +140,9 @@ int agentgate_file_open(struct file *file, int ret) {
 }
 
 SEC("lsm/bprm_check_security")
-int agentgate_bprm_check(struct linux_binprm *bprm, int ret) {
+int agentgate_bprm_check(unsigned long long *ctx) {
+    struct linux_binprm *bprm = (struct linux_binprm *)(unsigned long)ctx[0];
+    int ret = (int)ctx[1];
     if (ret != 0 || !bprm)
         return ret;
 
@@ -168,8 +172,10 @@ int agentgate_bprm_check(struct linux_binprm *bprm, int ret) {
 }
 
 SEC("lsm/socket_connect")
-int agentgate_socket_connect(struct socket *sock, struct sockaddr *address, int addrlen, int ret) {
-    (void)sock;
+int agentgate_socket_connect(unsigned long long *ctx) {
+    struct sockaddr *address = (struct sockaddr *)(unsigned long)ctx[1];
+    int addrlen = (int)ctx[2];
+    int ret = (int)ctx[3];
     if (ret != 0 || !address || addrlen < (int)sizeof(struct sockaddr_in))
         return ret;
 
