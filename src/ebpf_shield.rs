@@ -300,12 +300,27 @@ pub fn run_shield_daemon(bpf_obj: Option<&Path>, mode_override: Option<&str>) ->
         if let Some(m) = bpf.map_mut("BLOCKED_IPV4")
             && let Ok(mut map) = HashMap::<_, u32, u32>::try_from(m)
         {
+            let mut loaded = 0usize;
             for ip_s in &pol.blocked_ips {
                 if let Ok(ip) = ip_s.parse::<Ipv4Addr>() {
                     let ip_be = u32::from_ne_bytes(ip.octets());
-                    let _ = map.insert(&ip_be, &1u32, 0);
+                    if map.insert(&ip_be, &1u32, 0).is_ok() {
+                        loaded += 1;
+                    }
                 }
             }
+            for ip in crate::feeds::load_malicious_ips(&home) {
+                if loaded >= 30_000 {
+                    break;
+                }
+                let ip_be = u32::from_ne_bytes(ip.octets());
+                if map.insert(&ip_be, &1u32, 0).is_ok() {
+                    loaded += 1;
+                }
+            }
+            eprintln!(
+                "[agentgate-shield] loaded {loaded} denylisted C2/malicious IPv4 entries into eBPF"
+            );
         }
     };
 
@@ -366,6 +381,16 @@ pub fn run_shield_daemon(bpf_obj: Option<&Path>, mode_override: Option<&str>) ->
                             process_tree: Some(lineage.summary),
                             quarantine_id: None,
                             binary_name: Some(comm),
+                            remote_ip: if ev.event_type == 3 {
+                                Some(Ipv4Addr::from(ev.dst_ip.to_ne_bytes()).to_string())
+                            } else {
+                                None
+                            },
+                            remote_port: if ev.event_type == 3 {
+                                Some(ev.dst_port)
+                            } else {
+                                None
+                            },
                             acked: false,
                         },
                     );

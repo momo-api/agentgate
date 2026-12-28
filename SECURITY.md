@@ -10,9 +10,9 @@ We aim to acknowledge reports within 48 hours and provide a fix or mitigation gu
 
 | Version | Supported |
 | :--- | :--- |
-| `1.0.x` | Yes |
-| `0.3.x` | Security fixes only |
-| `< 0.3.0` | No |
+| `1.1.x` | Yes |
+| `1.0.x` | Security fixes only |
+| `< 1.0.0` | No |
 
 ## Threat Model (5-Layer Defense — "AI-Era Huorong")
 

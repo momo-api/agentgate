@@ -12,12 +12,59 @@ pub struct NetRule {
     pub action: String, // ALLOW | BLOCK
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_trusted_net_binaries() -> Vec<String> {
+    [
+        "chrome",
+        "chromium",
+        "firefox",
+        "antigravity",
+        "antigravity-app",
+        "language_server",
+        "clash-verge",
+        "verge-mihomo",
+        "mihomo",
+        "telegram-deskto",
+        "ssh",
+        "git",
+        "cargo",
+        "rustc",
+        "gh",
+        "dockerd",
+        "containerd",
+        "systemd-resolve",
+        "agentgate",
+        "agentgate-tray",
+        "claude",
+        "codex",
+        "cursor",
+        "code",
+        "node_repl",
+        "dots-bridge",
+        "aws-remote-runn",
+        "ollama",
+        "wechat",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HipsPolicy {
     pub enforcement_mode: String, // enforce | monitor
     pub auto_quarantine: bool,
+    #[serde(default = "default_true")]
+    pub net_prompt_unknown: bool,
+    #[serde(default)]
+    pub net_strict_kernel: bool,
     pub protected_paths: Vec<String>,
     pub trusted_binaries: Vec<String>,
+    #[serde(default = "default_trusted_net_binaries")]
+    pub trusted_net_binaries: Vec<String>,
     pub watch_dirs: Vec<String>,
     pub quarantine_drop_zones: Vec<String>,
     #[serde(default)]
@@ -33,6 +80,8 @@ impl Default for HipsPolicy {
         Self {
             enforcement_mode: "enforce".to_string(),
             auto_quarantine: true,
+            net_prompt_unknown: true,
+            net_strict_kernel: false,
             protected_paths: vec![
                 "~/.ssh".into(),
                 "~/.aws".into(),
@@ -72,6 +121,7 @@ impl Default for HipsPolicy {
             .into_iter()
             .map(String::from)
             .collect(),
+            trusted_net_binaries: default_trusted_net_binaries(),
             watch_dirs: vec![
                 "~/Downloads".into(),
                 "~/下载".into(),
@@ -137,7 +187,36 @@ pub fn trust_binary(home: &Path, binary: &str) -> Result<HipsPolicy, String> {
     }
     let mut pol = load_policy(home);
     if !pol.trusted_binaries.iter().any(|b| b == &clean) {
-        pol.trusted_binaries.push(clean);
+        pol.trusted_binaries.push(clean.clone());
+    }
+    if !pol.trusted_net_binaries.iter().any(|b| b == &clean) {
+        pol.trusted_net_binaries.push(clean);
+    }
+    save_policy(home, &pol)?;
+    Ok(pol)
+}
+
+pub fn allow_net_rule(home: &Path, binary: &str, target: &str) -> Result<HipsPolicy, String> {
+    let clean_bin = binary.trim().to_string();
+    if clean_bin.is_empty() {
+        return Err("Binary name cannot be empty".to_string());
+    }
+    let mut pol = load_policy(home);
+    let tgt = target.trim().to_string();
+    if tgt.is_empty() || tgt == "*" {
+        if !pol.trusted_net_binaries.iter().any(|b| b == &clean_bin) {
+            pol.trusted_net_binaries.push(clean_bin);
+        }
+    } else if !pol
+        .allowed_net_rules
+        .iter()
+        .any(|r| r.binary == clean_bin && r.target == tgt)
+    {
+        pol.allowed_net_rules.push(NetRule {
+            binary: clean_bin,
+            target: tgt,
+            action: "ALLOW".to_string(),
+        });
     }
     save_policy(home, &pol)?;
     Ok(pol)
@@ -174,10 +253,11 @@ pub fn run_policy_show(json_out: bool) -> ExitCode {
         println!("{}", serde_json::to_string_pretty(&pol).unwrap_or_default());
     } else {
         println!(
-            "\n{} AgentGate HIPS Policy | Mode: {} | Auto-Quarantine: {}",
+            "\n{} AgentGate HIPS Policy | Mode: {} | Auto-Quarantine: {} | Net Prompt: {}",
             "🛡️".bold(),
             pol.enforcement_mode.to_uppercase().cyan().bold(),
-            pol.auto_quarantine
+            pol.auto_quarantine,
+            pol.net_prompt_unknown
         );
         println!(
             "  Protected Vault Paths ({}): {}",
@@ -190,14 +270,14 @@ pub fn run_policy_show(json_out: bool) -> ExitCode {
             pol.trusted_binaries.join(", ").dimmed()
         );
         println!(
+            "  Trusted Net Binaries ({}): {}",
+            pol.trusted_net_binaries.len(),
+            pol.trusted_net_binaries.join(", ").dimmed()
+        );
+        println!(
             "  Watch Dirs ({}): {}",
             pol.watch_dirs.len(),
             pol.watch_dirs.join(", ").dimmed()
-        );
-        println!(
-            "  Drop Zones ({}): {}",
-            pol.quarantine_drop_zones.len(),
-            pol.quarantine_drop_zones.join(", ").dimmed()
         );
         if !pol.blocked_ips.is_empty() {
             println!(
@@ -214,7 +294,7 @@ pub fn run_policy_trust(bin: &str) -> ExitCode {
     match trust_binary(&config::home_dir(), bin) {
         Ok(_) => {
             println!(
-                "{} Added '{}' to trusted_binaries.",
+                "{} Added '{}' to trusted_binaries & trusted_net_binaries.",
                 "OK:".green().bold(),
                 bin
             );
@@ -285,17 +365,21 @@ mod tests {
         let p0 = load_policy(home);
         assert_eq!(p0.enforcement_mode, "enforce");
         assert!(p0.auto_quarantine);
+        assert!(p0.net_prompt_unknown);
 
         let p1 = trust_binary(home, "/usr/bin/mytool").unwrap();
         assert!(p1.trusted_binaries.contains(&"mytool".to_string()));
+        assert!(p1.trusted_net_binaries.contains(&"mytool".to_string()));
 
         let p2 = block_ip(home, "198.51.100.42").unwrap();
         assert!(p2.blocked_ips.contains(&"198.51.100.42".to_string()));
 
-        let p3 = set_mode(home, "monitor").unwrap();
-        assert_eq!(p3.enforcement_mode, "monitor");
+        let p3 = allow_net_rule(home, "curl", "203.0.113.5").unwrap();
+        assert_eq!(p3.allowed_net_rules.len(), 1);
 
-        // Reload confirms persistence
+        let p4 = set_mode(home, "monitor").unwrap();
+        assert_eq!(p4.enforcement_mode, "monitor");
+
         let loaded = load_policy(home);
         assert_eq!(loaded.enforcement_mode, "monitor");
         assert!(loaded.trusted_binaries.contains(&"mytool".to_string()));

@@ -1,14 +1,16 @@
 use crate::config::{self, AiScanConfig};
+use crate::feeds::HashDb;
 use crate::quarantine;
 use crate::rules::{Severity, is_benign_domain, load_all_rules, url_regex};
 use crate::yara_engine::YaraEngine;
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::time::Duration;
 use walkdir::WalkDir;
 
@@ -56,6 +58,7 @@ pub struct ScanReport {
     pub files_scanned: usize,
     pub rules_loaded: usize,
     pub yara_rules_loaded: usize,
+    pub hash_db_loaded: usize,
     pub verdict: String,
     pub findings: Vec<Finding>,
     pub quarantined_files: Vec<String>,
@@ -207,7 +210,10 @@ pub fn scan_path_full(
     let rules_loaded = rules.len();
     let yara = YaraEngine::load(extra_yara_dir)?;
     let yara_rules_loaded = yara.rule_count();
-    let vault = quarantine::vault_dir(&config::home_dir());
+    let home = config::home_dir();
+    let hash_db = HashDb::load(&home);
+    let hash_db_loaded = hash_db.len();
+    let vault = quarantine::vault_dir(&home);
 
     let u_re = url_regex();
     let mut findings = Vec::new();
@@ -258,6 +264,29 @@ pub fn scan_path_full(
         } else {
             rel
         };
+
+        // 0. Threat-Intel SHA-256 hash DB lookup (O(1) on all files including binaries)
+        if hash_db_loaded > 0 {
+            let mut h = Sha256::new();
+            h.update(&bytes);
+            let digest = hex::encode(h.finalize());
+            if let Some(label) = hash_db.lookup(&digest) {
+                let rid = "FEED-SHA256".to_string();
+                let title = format!("Known malware SHA-256: {label}");
+                critical_paths
+                    .entry(path.to_path_buf())
+                    .or_insert_with(|| (rid.clone(), title.clone()));
+                findings.push(Finding {
+                    rule_id: rid,
+                    owasp: "THREAT-INTEL".to_string(),
+                    severity: Severity::Critical,
+                    title,
+                    file: rel.clone(),
+                    line: 0,
+                    snippet: format!("sha256={}", &digest[..16]),
+                });
+            }
+        }
 
         // 1. Run VirusTotal YARA-X engine on ALL files (including ELF / PE / Mach-O binaries)
         for ym in yara.scan_bytes(&bytes) {
@@ -398,12 +427,70 @@ pub fn scan_path_full(
         files_scanned,
         rules_loaded,
         yara_rules_loaded,
+        hash_db_loaded,
         verdict,
         findings,
         quarantined_files,
         external_domains,
         ai_verdict,
     })
+}
+
+fn run_clamav_companion(target: &Path, report: &mut ScanReport) {
+    let bin = if Command::new("which")
+        .arg("clamdscan")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        Some((
+            "clamdscan",
+            vec!["--no-summary".to_string(), target.display().to_string()],
+        ))
+    } else if Command::new("which")
+        .arg("clamscan")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        Some((
+            "clamscan",
+            vec![
+                "--no-summary".to_string(),
+                "--infected".to_string(),
+                "-r".to_string(),
+                target.display().to_string(),
+            ],
+        ))
+    } else {
+        None
+    };
+
+    let Some((cmd, args)) = bin else {
+        eprintln!(
+            "{} ClamAV not installed. Run `bash scripts/setup-clamav.sh` for optional 8M+ legacy signature scanning.",
+            "INFO:".yellow().bold()
+        );
+        return;
+    };
+
+    if let Ok(out) = Command::new(cmd).args(&args).output() {
+        let txt = String::from_utf8_lossy(&out.stdout);
+        for line in txt.lines() {
+            if let Some(rest) = line.strip_suffix(" FOUND")
+                && let Some((file, sig)) = rest.rsplit_once(':')
+            {
+                report.findings.push(Finding {
+                    rule_id: format!("CLAMAV:{}", sig.trim()),
+                    owasp: "CLAMAV-DB".to_string(),
+                    severity: Severity::Critical,
+                    title: format!("ClamAV signature match: {}", sig.trim()),
+                    file: file.trim().to_string(),
+                    line: 0,
+                    snippet: "ClamAV companion engine".to_string(),
+                });
+                report.verdict = "BLOCK".to_string();
+            }
+        }
+    }
 }
 
 pub fn run_scan(
@@ -413,15 +500,19 @@ pub fn run_scan(
     extra_rules_dir: Option<&Path>,
     extra_yara_dir: Option<&Path>,
     auto_quarantine: bool,
+    use_clamav: bool,
 ) -> ExitCode {
-    let report = match scan_path_full(target, ai, extra_rules_dir, extra_yara_dir, auto_quarantine)
-    {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("{} {}", "ERROR:".red().bold(), e);
-            return ExitCode::from(2);
-        }
-    };
+    let mut report =
+        match scan_path_full(target, ai, extra_rules_dir, extra_yara_dir, auto_quarantine) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("{} {}", "ERROR:".red().bold(), e);
+                return ExitCode::from(2);
+            }
+        };
+    if use_clamav {
+        run_clamav_companion(target, &mut report);
+    }
 
     if json_out {
         println!(

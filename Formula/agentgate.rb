@@ -1,7 +1,7 @@
 class Agentgate < Formula
   desc "AI-era Huorong-style local security gatekeeper (eBPF LSM, YARA-X, Quarantine, MCP Proxy, Sandbox)"
   homepage "https://github.com/momo-api/agentgate"
-  version "1.0.0"
+  version "1.1.0"
   license "Apache-2.0"
 
   on_macos do

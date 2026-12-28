@@ -1,9 +1,9 @@
-use crate::{config, policy, quarantine, scanner};
+use crate::{config, net_monitor, policy, quarantine, scanner};
 use chrono::Utc;
 use colored::Colorize;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ pub struct PendingAlert {
     pub id: String,
     pub ts: String,
     pub severity: String, // CRITICAL | HIGH | WARN
-    pub source: String,   // inotify | fanotify | ebpf-lsm | simulate
+    pub source: String,   // inotify | net-guard | fanotify | ebpf-lsm | simulate
     pub rule_id: String,
     pub title: String,
     pub target: String,
@@ -30,6 +30,10 @@ pub struct PendingAlert {
     pub quarantine_id: Option<String>,
     #[serde(default)]
     pub binary_name: Option<String>,
+    #[serde(default)]
+    pub remote_ip: Option<String>,
+    #[serde(default)]
+    pub remote_port: Option<u16>,
     pub acked: bool,
 }
 
@@ -201,6 +205,63 @@ fn run_user_guard() -> ExitCode {
         eprintln!("[agentgate-guard] No watch directories exist yet.");
     }
 
+    // Background outbound network monitor (user-space, zero sudo required)
+    let net_home = home.clone();
+    std::thread::spawn(move || {
+        let mut seen_conns: HashSet<(u32, String, u16)> = HashSet::new();
+        loop {
+            let pol = policy::load_policy(&net_home);
+            let conns = net_monitor::collect_live_connections(&net_home);
+            for c in conns {
+                if c.status == "BLOCKED_C2" || (pol.net_prompt_unknown && c.status == "PROMPT") {
+                    let key = (c.pid, c.remote_ip.clone(), c.remote_port);
+                    if seen_conns.insert(key) {
+                        let is_c2 = c.status == "BLOCKED_C2";
+                        push_alert(
+                            &net_home,
+                            PendingAlert {
+                                id: format!(
+                                    "net_{}_{}",
+                                    Utc::now().format("%Y%m%d%H%M%S%3f"),
+                                    c.pid
+                                ),
+                                ts: Utc::now().to_rfc3339(),
+                                severity: if is_c2 { "CRITICAL" } else { "HIGH" }.to_string(),
+                                source: "net-guard".to_string(),
+                                rule_id: if is_c2 {
+                                    "NET-C2-BLOCK"
+                                } else {
+                                    "NET-EGRESS-PROMPT"
+                                }
+                                .to_string(),
+                                title: if is_c2 {
+                                    format!("Process '{}' contacted known malicious/C2 IP", c.comm)
+                                } else {
+                                    format!(
+                                        "Untrusted process '{}' opened external connection",
+                                        c.comm
+                                    )
+                                },
+                                target: format!("{}:{}", c.remote_ip, c.remote_port),
+                                pid: Some(c.pid),
+                                process_tree: Some(c.process_tree),
+                                quarantine_id: None,
+                                binary_name: Some(c.comm),
+                                remote_ip: Some(c.remote_ip),
+                                remote_port: Some(c.remote_port),
+                                acked: false,
+                            },
+                        );
+                    }
+                }
+            }
+            if seen_conns.len() > 2000 {
+                seen_conns.clear();
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
+
     let mut last_seen: HashMap<PathBuf, Instant> = HashMap::new();
     for res in rx {
         let Ok(ev) = res else { continue };
@@ -239,6 +300,8 @@ fn run_user_guard() -> ExitCode {
                         process_tree: None,
                         quarantine_id: None,
                         binary_name: None,
+                        remote_ip: None,
+                        remote_port: None,
                         acked: false,
                     },
                 );
@@ -283,6 +346,8 @@ fn run_user_guard() -> ExitCode {
                         process_tree: None,
                         quarantine_id: q_id,
                         binary_name: None,
+                        remote_ip: None,
+                        remote_port: None,
                         acked: false,
                     },
                 );
@@ -406,6 +471,8 @@ fn run_fanotify_guard() -> ExitCode {
                                 .file_name()
                                 .and_then(|s| s.to_str())
                                 .map(String::from),
+                            remote_ip: None,
+                            remote_port: None,
                             acked: false,
                         },
                     );

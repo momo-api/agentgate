@@ -463,6 +463,42 @@ else
   record "10. CO-RE eBPF LSM ELF Build & Shield Readiness" "0" "$(echo "$BPF_BUILD_OUT" | tr '\n' ' ' | cut -c1-220)"
 fi
 
+# ------------------------------------------------------------------------------
+# Test 11: Offline Threat-Intel Hash DB + 20-Rule YARA-X PE/ELF/Python + /bin/ls 0-FP
+# ------------------------------------------------------------------------------
+mkdir -p "$TMP/t11_home/.config/agentgate/feeds" "$TMP/t11_fx"
+printf "BENIGN_HASH_DB_SIM_SAMPLE_2026\n" > "$TMP/t11_fx/known_hash.bin"
+SAMPLE_HASH=$(sha256sum "$TMP/t11_fx/known_hash.bin" | awk '{print $1}')
+echo "${SAMPLE_HASH};Simulated Test Hash IOC" > "$TMP/t11_home/.config/agentgate/feeds/malware_sha256.txt"
+python3 - "$TMP/t11_fx/mock_pe.bin" <<'PY'
+import sys
+open(sys.argv[1], "wb").write(b"MZ\x90\x00\x03\x00\x00\x00CryptUnprotectData Login Data MetaMask")
+PY
+
+T11_OUT=$(HOME="$TMP/t11_home" "$BIN" scan "$TMP/t11_fx" --json 2>&1 || true)
+LS_OUT=$("$BIN" scan /bin/ls --json 2>&1 || true)
+if echo "$T11_OUT" | grep -q '"FEED-SHA256"' \
+  && echo "$T11_OUT" | grep -q 'YARA:AG_YARA_PE_Infostealer_Browser_Wallet' \
+  && echo "$LS_OUT" | grep -q '"verdict": "PASS"'; then
+  record "11. Hash DB Lookup + 20-Rule YARA-X + /bin/ls 0-FP" "1" "FEED-SHA256 + PE stealer caught, /bin/ls PASS (0 FP)"
+else
+  record "11. Hash DB Lookup + 20-Rule YARA-X + /bin/ls 0-FP" "0" "t11=$(echo "$T11_OUT" | tr '\n' ' ' | cut -c1-160)"
+fi
+
+# ------------------------------------------------------------------------------
+# Test 12: Live Outbound Net Monitor + Cockpit v1.1 (/api/feeds, /api/net)
+# ------------------------------------------------------------------------------
+NET_CLI=$("$BIN" net --json 2>&1 || true)
+API_FEEDS=$(curl -sf --max-time 5 http://127.0.0.1:17659/api/feeds || true)
+API_NET=$(curl -sf --max-time 5 http://127.0.0.1:17659/api/net || true)
+if echo "$NET_CLI" | grep -q '^\[' \
+  && echo "$API_FEEDS" | grep -q '"sha256_count"' \
+  && echo "$API_NET" | grep -q '^\['; then
+  record "12. Live Net Monitor + Cockpit v1.1 Feed/Net APIs" "1" "agentgate net + /api/feeds + /api/net 200 OK"
+else
+  record "12. Live Net Monitor + Cockpit v1.1 Feed/Net APIs" "0" "feeds=${#API_FEEDS} net=${#API_NET}"
+fi
+
 echo ""
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [[ $FAIL -eq 0 ]]

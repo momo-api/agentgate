@@ -2,7 +2,9 @@ mod audit;
 mod config;
 mod daemon;
 mod ebpf_shield;
+mod feeds;
 mod guard;
+mod net_monitor;
 mod policy;
 mod proc_tree;
 mod protect;
@@ -22,7 +24,7 @@ use std::process::ExitCode;
 #[command(
     name = "agentgate",
     version,
-    about = "AI-era Huorong-style local security gatekeeper (eBPF LSM, YARA-X, Quarantine, MCP Proxy, Sandbox)"
+    about = "AI-era Huorong-style local security gatekeeper (eBPF LSM, YARA-X, Threat Feeds, Net Control, Quarantine, MCP Proxy)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -31,7 +33,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Scan a Skill, MCP server, binary, or repository (static + YAML + YARA-X + optional AI)
+    /// Scan a Skill, MCP server, binary, or repository (static + YAML + YARA-X + Hash DB + AI + optional ClamAV)
     Scan {
         /// Target file or directory to scan
         path: PathBuf,
@@ -47,6 +49,9 @@ enum Commands {
         /// Automatically quarantine files triggering CRITICAL findings
         #[arg(long)]
         quarantine: bool,
+        /// Also scan via optional ClamAV companion engine (clamdscan/clamscan)
+        #[arg(long)]
+        clamav: bool,
         /// Enable LLM semantic audit via an OpenAI-compatible endpoint
         #[arg(long)]
         ai: bool,
@@ -62,70 +67,51 @@ enum Commands {
     },
     /// Audit local AI configs, SSH hygiene, persistence, and GPU miner anomalies
     Audit {
-        /// Save current AI config & autostart SHA-256 hashes as trusted baseline
         #[arg(long)]
         save_baseline: bool,
-        /// Emit machine-readable JSON report
         #[arg(long)]
         json: bool,
-        /// Send desktop notification and log alert when verdict is WARN/ALERT
         #[arg(long)]
         notify: bool,
     },
     /// Run an untrusted command or MCP server inside a zero-trust sandbox (bubblewrap / sandbox-exec)
     Run {
-        /// Enable sandbox isolation
         #[arg(long, default_value_t = true)]
         sandbox: bool,
-        /// Disable all network access inside the sandbox
         #[arg(long)]
         net_none: bool,
-        /// Workspace directory to expose inside the sandbox (defaults to current dir)
         #[arg(long)]
         workdir: Option<PathBuf>,
-        /// Mount workspace read-only instead of read-write
         #[arg(long)]
         ro: bool,
-        /// Command and arguments to execute (after --)
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
     },
     /// Wrap a stdio MCP server with ETDI schema SHA-256 pinning, poisoning guard & secret redaction
     Proxy {
-        /// Path to the JSON file storing pinned tool schema hashes
         #[arg(long)]
         pin: PathBuf,
-        /// Optional JSONL audit log path (defaults to ~/.config/agentgate/audit.jsonl)
         #[arg(long)]
         audit_log: Option<PathBuf>,
-        /// Strict mode: block tools/list responses on poisoning or schema drift
         #[arg(long, default_value_t = true)]
         strict: bool,
-        /// Redact API keys and private key headers in outbound client->MCP payloads (MCP01)
         #[arg(long, default_value_t = true)]
         redact_secrets: bool,
-        /// Target stdio MCP command and arguments (after --)
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
     },
     /// Inspect, wrap, or revert local AI client MCP configs behind AgentGate ETDI proxy
     Protect {
-        /// Wrap unprotected stdio MCP servers with backups in ~/.config/agentgate/backups/
         #[arg(long)]
         apply: bool,
-        /// Revert wrapped MCP servers back to their original commands
         #[arg(long)]
         revert: bool,
-        /// Display current MCP protection matrix (default action)
         #[arg(long)]
         status: bool,
-        /// Filter to a single client (e.g. claude-desktop, claude-code, antigravity, cursor)
         #[arg(long)]
         client: Option<String>,
-        /// Comma-separated MCP server names to skip when applying protection
         #[arg(long)]
         exclude: Option<String>,
-        /// Emit machine-readable JSON report
         #[arg(long)]
         json: bool,
     },
@@ -139,6 +125,16 @@ enum Commands {
         #[command(subcommand)]
         action: YaraAction,
     },
+    /// Sync and inspect live open-source malware SHA-256, C2 IP, and YARA threat-intel feeds
+    Feed {
+        #[command(subcommand)]
+        action: FeedAction,
+    },
+    /// Inspect live outbound TCP connections with process-tree lineage and C2 classification
+    Net {
+        #[arg(long)]
+        json: bool,
+    },
     /// Manage XOR-neutralized Quarantine Vault
     Quarantine {
         #[command(subcommand)]
@@ -149,24 +145,19 @@ enum Commands {
         #[command(subcommand)]
         action: PolicyAction,
     },
-    /// Run real-time file/execution guard (user-space inotify or root fanotify)
+    /// Run real-time file/network/execution guard (user-space inotify+net or root fanotify)
     Guard {
-        /// Guard mode: 'user' (unprivileged inotify + YARA-X) or 'fanotify' (root pre-exec)
         #[arg(long, default_value = "user")]
         mode: String,
     },
-    /// Check status or run CO-RE eBPF LSM kernel credential vault & egress shield
+    /// Check status or run CO-RE eBPF LSM kernel credential vault & 32K C2 egress shield
     Shield {
-        /// Custom path to compiled agentgate_lsm.bpf.o
         #[arg(long)]
         bpf_obj: Option<PathBuf>,
-        /// Override HIPS enforcement mode (enforce | monitor)
         #[arg(long)]
         mode: Option<String>,
-        /// Show unprivileged kernel & daemon readiness status
         #[arg(long)]
         status: bool,
-        /// Emit machine-readable JSON status
         #[arg(long)]
         json: bool,
     },
@@ -177,7 +168,6 @@ enum Commands {
     },
     /// Launch the lightweight local Web Security Cockpit on 127.0.0.1
     Ui {
-        /// Local port to bind on 127.0.0.1
         #[arg(long, default_value_t = 17654)]
         port: u16,
     },
@@ -185,36 +175,45 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum RulesAction {
-    /// List all active built-in and custom YAML rules
     List {
         #[arg(long)]
         json: bool,
     },
-    /// Validate a YAML rule file or directory
-    Validate { path: PathBuf },
-    /// Create ~/.config/agentgate/rules/ with a sample custom YAML rule file
+    Validate {
+        path: PathBuf,
+    },
     Init,
 }
 
 #[derive(Subcommand)]
 enum YaraAction {
-    /// List compiled YARA-X signatures
     List {
         #[arg(long)]
         json: bool,
     },
-    /// Validate a .yar/.yara file or directory
-    Validate { path: PathBuf },
+    Validate {
+        path: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum FeedAction {
+    Update {
+        #[arg(long)]
+        json: bool,
+    },
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
 enum QuarantineAction {
-    /// List quarantined items
     List {
         #[arg(long)]
         json: bool,
     },
-    /// Manually quarantine a suspicious file
     Add {
         path: PathBuf,
         #[arg(long, default_value = "MANUAL")]
@@ -222,41 +221,41 @@ enum QuarantineAction {
         #[arg(long, default_value = "Manually quarantined")]
         reason: String,
     },
-    /// Restore a quarantined file to its original path
-    Restore { id: String },
-    /// Securely delete a quarantined item from the vault
-    Delete { id: String },
+    Restore {
+        id: String,
+    },
+    Delete {
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
 enum PolicyAction {
-    /// Show current HIPS policy
     Show {
         #[arg(long)]
         json: bool,
     },
-    /// Allowlist a binary name in trusted_binaries
-    TrustBin { binary: String },
-    /// Add an IPv4 address to kernel eBPF BLOCKED_IPV4 denylist
-    BlockIp { ip: String },
-    /// Switch enforcement mode (enforce | monitor)
-    Mode { mode: String },
-    /// Reset policy to defaults
+    TrustBin {
+        binary: String,
+    },
+    BlockIp {
+        ip: String,
+    },
+    Mode {
+        mode: String,
+    },
     Reset,
 }
 
 #[derive(Subcommand)]
 enum DaemonAction {
-    /// Install and start Cockpit UI, Guard, Tray Popup & periodic Host Sentinel timer
     Install {
         #[arg(long, default_value_t = 17654)]
         port: u16,
         #[arg(long, default_value_t = 10)]
         interval_min: u32,
     },
-    /// Stop and remove AgentGate background daemon units
     Uninstall,
-    /// Show status of AgentGate background daemon units
     Status,
 }
 
@@ -269,6 +268,7 @@ fn main() -> ExitCode {
             rules,
             yara,
             quarantine,
+            clamav,
             ai,
             ai_url,
             ai_model,
@@ -286,6 +286,7 @@ fn main() -> ExitCode {
                 rules.as_deref(),
                 yara.as_deref(),
                 quarantine,
+                clamav,
             )
         }
         Commands::Audit {
@@ -324,6 +325,11 @@ fn main() -> ExitCode {
             YaraAction::List { json } => yara_engine::run_yara_list(json),
             YaraAction::Validate { path } => yara_engine::run_yara_validate(&path),
         },
+        Commands::Feed { action } => match action {
+            FeedAction::Update { json } => feeds::run_feed_update(json),
+            FeedAction::Status { json } => feeds::run_feed_status(json),
+        },
+        Commands::Net { json } => net_monitor::run_net_list(json),
         Commands::Quarantine { action } => match action {
             QuarantineAction::List { json } => quarantine::run_quarantine_list(json),
             QuarantineAction::Add {

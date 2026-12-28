@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AgentGate v1.0 Native Ubuntu Top-Bar Tray & Huorong-Style Interactive Threat Popup."""
+"""AgentGate v1.1 Native Ubuntu Top-Bar Tray & Smart Huorong-Style Interactive Popup."""
 import json
 import os
 import signal
@@ -25,12 +25,11 @@ SVG_TEMPLATE = """<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"
 
 def ensure_icons():
     ICON_DIR.mkdir(parents=True, exist_ok=True)
-    colors = {
+    for name, fill in {
         "shield-ok": "#22c55e",
         "shield-warn": "#f59e0b",
         "shield-alert": "#ef4444",
-    }
-    for name, fill in colors.items():
+    }.items():
         p = ICON_DIR / f"{name}.svg"
         if not p.exists():
             p.write_text(SVG_TEMPLATE.format(fill=fill), encoding="utf-8")
@@ -53,7 +52,7 @@ def api_post(path, payload):
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=5.0) as r:
+        with urllib.request.urlopen(req, timeout=15.0) as r:
             return json.loads(r.read().decode("utf-8"))
     except Exception:
         return None
@@ -61,11 +60,14 @@ def api_post(path, payload):
 
 DARK_CSS = b"""
 window.ag-popup { background: #0f1620; color: #e8eef6; border: 2px solid #ef4444; border-radius: 10px; }
+window.ag-popup-warn { background: #0f1620; color: #e8eef6; border: 2px solid #f59e0b; border-radius: 10px; }
 label.ag-title { font-size: 16px; font-weight: bold; color: #fca5a5; }
+label.ag-title-warn { font-size: 16px; font-weight: bold; color: #fde68a; }
 label.ag-sub { color: #9bb0c8; font-size: 12px; }
-button.ag-keep { background: #dc2626; color: white; font-weight: bold; }
-button.ag-restore { background: #1e293b; color: #e8eef6; }
-button.ag-trust { background: #2563eb; color: white; }
+button.ag-danger { background: #dc2626; color: white; font-weight: bold; }
+button.ag-amber { background: #d97706; color: white; font-weight: bold; }
+button.ag-sec { background: #1e293b; color: #e8eef6; }
+button.ag-blue { background: #2563eb; color: white; }
 """
 
 
@@ -89,13 +91,14 @@ class AgentGateTray:
         self.indicator.set_icon_full("shield-ok", "AgentGate Security")
 
         self.menu = Gtk.Menu()
-        self.status_item = Gtk.MenuItem(label="AgentGate v1.0 · Connecting...")
+        self.status_item = Gtk.MenuItem(label="AgentGate v1.1 · Connecting...")
         self.status_item.set_sensitive(False)
         self.menu.append(self.status_item)
         self.menu.append(Gtk.SeparatorMenuItem())
 
         for label, cb in [
             ("打开安全控制台 (Open Cockpit)", self.open_cockpit),
+            ("更新病毒库与威胁情报 (Update Feeds)", self.update_feeds),
             ("快速扫描下载目录 (Scan ~/Downloads)", self.quick_scan_downloads),
             ("立即巡检 (Host Re-Audit)", self.re_audit),
             ("模拟拦截弹窗演练 (Test Popup)", self.simulate_popup),
@@ -120,7 +123,7 @@ class AgentGateTray:
 
     def poll(self):
         audit = api_get("/api/audit")
-        shield = api_get("/api/shield")
+        feeds = api_get("/api/feeds")
         if audit:
             verdict = audit.get("verdict", "UNKNOWN")
             icon = (
@@ -129,10 +132,13 @@ class AgentGateTray:
                 else ("shield-warn" if verdict == "WARN" else "shield-alert")
             )
             self.indicator.set_icon_full(icon, f"AgentGate {verdict}")
-            mode = (shield or {}).get("active_summary", "ACTIVE")
-            self.status_item.set_label(f"AgentGate v1.0 · {verdict} ({mode})")
+            h_cnt = (feeds or {}).get("sha256_count", 0)
+            ip_cnt = (feeds or {}).get("malicious_ip_count", 0)
+            self.status_item.set_label(
+                f"AgentGate v1.1 · {verdict} ({h_cnt} hash / {ip_cnt} IP)"
+            )
         else:
-            self.status_item.set_label("AgentGate v1.0 · Cockpit offline")
+            self.status_item.set_label("AgentGate v1.1 · Cockpit offline")
 
         alerts = api_get("/api/alerts")
         if isinstance(alerts, list):
@@ -145,6 +151,16 @@ class AgentGateTray:
 
     def open_cockpit(self, _):
         webbrowser.open(API_BASE)
+
+    def update_feeds(self, _):
+        self.status_item.set_label("AgentGate v1.1 · Updating feeds...")
+        res = api_post("/api/feeds/update", {})
+        if res and "sha256_count" in res:
+            self.status_item.set_label(
+                f"Updated: {res['sha256_count']} hash / {res['malicious_ip_count']} C2 IP"
+            )
+        else:
+            self.status_item.set_label("Feed update failed (check network)")
 
     def quick_scan_downloads(self, _):
         target = str(Path.home() / "下载")
@@ -164,9 +180,14 @@ class AgentGateTray:
         GLib.timeout_add(250, self.poll)
 
     def show_threat_popup(self, alert):
-        win = Gtk.Window(title="AgentGate 实时拦截警报")
-        win.get_style_context().add_class("ag-popup")
-        win.set_default_size(460, 230)
+        sev = alert.get("severity", "CRITICAL")
+        src = alert.get("source", "")
+        is_warn = sev == "WARN" and not alert.get("quarantine_id")
+        is_net = src in ("net-guard", "ebpf-lsm", "fanotify", "simulate")
+
+        win = Gtk.Window(title="AgentGate 安全提醒" if is_warn else "AgentGate 实时拦截警报")
+        win.get_style_context().add_class("ag-popup-warn" if is_warn else "ag-popup")
+        win.set_default_size(480, 235)
         win.set_position(Gtk.WindowPosition.CENTER)
         win.set_keep_above(True)
         win.set_border_width(16)
@@ -174,11 +195,9 @@ class AgentGateTray:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         win.add(box)
 
-        title = Gtk.Label(
-            label=f"⚠ [{alert.get('severity', 'CRITICAL')}] {alert.get('rule_id', 'ALERT')}"
-        )
+        title = Gtk.Label(label=f"{'ℹ' if is_warn else '⚠'} [{sev}] {alert.get('rule_id', 'ALERT')}")
         title.set_xalign(0)
-        title.get_style_context().add_class("ag-title")
+        title.get_style_context().add_class("ag-title-warn" if is_warn else "ag-title")
         box.pack_start(title, False, False, 0)
 
         desc = Gtk.Label(label=str(alert.get("title", "")))
@@ -198,40 +217,81 @@ class AgentGateTray:
         box.pack_start(sub, False, False, 0)
 
         btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        btn_keep = Gtk.Button(label="保持拦截 (Keep Blocked)")
-        btn_keep.get_style_context().add_class("ag-keep")
 
-        def on_keep(_):
+        def ack_and_close():
             api_post("/api/alerts/ack", {"id": alert["id"]})
             win.destroy()
 
-        btn_keep.connect("activate", on_keep)
-        btn_keep.connect("clicked", on_keep)
-        btn_row.pack_start(btn_keep, True, True, 0)
+        if is_warn:
+            b_ok = Gtk.Button(label="我知道了 (Acknowledge)")
+            b_ok.get_style_context().add_class("ag-amber")
+            b_ok.connect("clicked", lambda _: ack_and_close())
+            btn_row.pack_start(b_ok, True, True, 0)
 
-        if alert.get("quarantine_id"):
-            btn_restore = Gtk.Button(label="恢复文件 (Restore)")
-            btn_restore.get_style_context().add_class("ag-restore")
+            b_open = Gtk.Button(label="打开控制台 (Cockpit)")
+            b_open.get_style_context().add_class("ag-sec")
 
-            def on_restore(_):
+            def on_open(_):
+                webbrowser.open(API_BASE)
+                ack_and_close()
+
+            b_open.connect("clicked", on_open)
+            btn_row.pack_start(b_open, True, True, 0)
+        elif alert.get("quarantine_id"):
+            b_keep = Gtk.Button(label="保持隔离 (Keep Quarantined)")
+            b_keep.get_style_context().add_class("ag-danger")
+            b_keep.connect("clicked", lambda _: ack_and_close())
+            btn_row.pack_start(b_keep, True, True, 0)
+
+            b_res = Gtk.Button(label="恢复文件 (Restore)")
+            b_res.get_style_context().add_class("ag-sec")
+
+            def on_res(_):
                 api_post("/api/quarantine/restore", {"id": alert["quarantine_id"]})
-                api_post("/api/alerts/ack", {"id": alert["id"]})
-                win.destroy()
+                ack_and_close()
 
-            btn_restore.connect("clicked", on_restore)
-            btn_row.pack_start(btn_restore, True, True, 0)
+            b_res.connect("clicked", on_res)
+            btn_row.pack_start(b_res, True, True, 0)
+        elif is_net:
+            b_blk = Gtk.Button(label="拉黑 IP 并强杀 (Block & Kill)")
+            b_blk.get_style_context().add_class("ag-danger")
 
-        if alert.get("binary_name"):
-            btn_trust = Gtk.Button(label="信任程序 (Trust)")
-            btn_trust.get_style_context().add_class("ag-trust")
+            def on_blk(_):
+                if alert.get("remote_ip"):
+                    api_post("/api/net/block", {"ip": alert["remote_ip"]})
+                if alert.get("pid") and src != "simulate":
+                    api_post("/api/net/kill", {"pid": alert["pid"]})
+                ack_and_close()
 
-            def on_trust(_):
-                api_post("/api/policy/trust", {"binary": alert["binary_name"]})
-                api_post("/api/alerts/ack", {"id": alert["id"]})
-                win.destroy()
+            b_blk.connect("clicked", on_blk)
+            btn_row.pack_start(b_blk, True, True, 0)
 
-            btn_trust.connect("clicked", on_trust)
-            btn_row.pack_start(btn_trust, True, True, 0)
+            b_allow = Gtk.Button(label="放行并记住 (Always Allow)")
+            b_allow.get_style_context().add_class("ag-blue")
+
+            def on_allow(_):
+                if alert.get("binary_name"):
+                    api_post(
+                        "/api/net/allow",
+                        {
+                            "binary": alert["binary_name"],
+                            "target": alert.get("remote_ip") or "*",
+                        },
+                    )
+                ack_and_close()
+
+            b_allow.connect("clicked", on_allow)
+            btn_row.pack_start(b_allow, True, True, 0)
+
+            b_dis = Gtk.Button(label="忽略")
+            b_dis.get_style_context().add_class("ag-sec")
+            b_dis.connect("clicked", lambda _: ack_and_close())
+            btn_row.pack_start(b_dis, False, False, 0)
+        else:
+            b_ok = Gtk.Button(label="确认关闭 (Dismiss)")
+            b_ok.get_style_context().add_class("ag-danger")
+            b_ok.connect("clicked", lambda _: ack_and_close())
+            btn_row.pack_start(b_ok, True, True, 0)
 
         box.pack_end(btn_row, False, False, 4)
         win.show_all()

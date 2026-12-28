@@ -29,7 +29,7 @@ struct {
 
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, 4096);
+    __uint(max_entries, 32768);
     __type(key, __u32);
     __type(value, __u32);
 } BLOCKED_IPV4 SEC(".maps");

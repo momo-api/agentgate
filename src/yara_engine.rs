@@ -262,7 +262,11 @@ mod tests {
     #[test]
     fn yara_detects_eicar_and_mock_elf_stealer_and_passes_clean() {
         let engine = YaraEngine::load(None).expect("compile built-in YARA rules");
-        assert!(engine.rule_count() >= 5);
+        assert!(
+            engine.rule_count() >= 20,
+            "expected >= 20 built-in rules, got {}",
+            engine.rule_count()
+        );
 
         let eicar = [
             "X5O!P%@AP[4\\PZX54(P^)7CC)7}$",
@@ -274,18 +278,34 @@ mod tests {
         let m1 = engine.scan_bytes(eicar.as_bytes());
         assert!(m1.iter().any(|m| m.rule_name == "AG_YARA_EICAR_Test"));
 
-        // Synthetic ELF header + 2 IOC strings (NOT executable, pure byte buffer)
+        // Synthetic ELF header + IOC strings (NOT executable, pure byte buffer)
         let mut fake_elf = b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
-        fake_elf.extend_from_slice(b"stratum+tcp://pool.invalid beretta_stealer");
+        fake_elf.extend_from_slice(b"stratum+tcp://pool.invalid beretta_stealer xmrig");
         let m2 = engine.scan_bytes(&fake_elf);
         assert!(
             m2.iter()
                 .any(|m| m.rule_name == "AG_YARA_ELF_Cred_Stealer_Indicators")
         );
+        assert!(m2.iter().any(|m| m.rule_name == "AG_YARA_ELF_Crypto_Miner"));
+
+        // Synthetic PE infostealer buffer (non-executable bytes)
+        let mut fake_pe = b"MZ\x90\x00\x03\x00\x00\x00".to_vec();
+        fake_pe.extend_from_slice(b"CryptUnprotectData Login Data MetaMask");
+        let m3 = engine.scan_bytes(&fake_pe);
+        assert!(
+            m3.iter()
+                .any(|m| m.rule_name == "AG_YARA_PE_Infostealer_Browser_Wallet")
+        );
 
         // Clean ELF bytes pass with 0 hits
         let clean_elf = b"\x7fELF\x02\x01\x01\x00hello world clean binary";
         assert!(engine.scan_bytes(clean_elf).is_empty());
+
+        // Real system /bin/ls must have 0 false positives
+        if let Ok(ls_bytes) = fs::read("/bin/ls") {
+            let ls_hits = engine.scan_bytes(&ls_bytes);
+            assert!(ls_hits.is_empty(), "false positive on /bin/ls: {ls_hits:?}");
+        }
 
         // Clean text passes with 0 hits
         assert!(
