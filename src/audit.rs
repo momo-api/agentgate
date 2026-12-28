@@ -183,13 +183,13 @@ fn notify_host_alert(report: &AuditReport) {
     }
 
     #[cfg(target_os = "linux")]
-    {
+    if report.verdict == "ALERT" {
         let _ = Command::new("notify-send")
             .args(["-u", "critical", "-a", "AgentGate", &summary, &body])
             .status();
     }
     #[cfg(target_os = "macos")]
-    {
+    if report.verdict == "ALERT" {
         let script = format!(
             "display notification {:?} with title {:?}",
             body.replace('\n', " "),

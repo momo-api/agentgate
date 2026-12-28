@@ -3,7 +3,7 @@ use chrono::Utc;
 use colored::Colorize;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -65,38 +65,52 @@ pub fn save_alerts(home: &Path, alerts: &[PendingAlert]) {
     }
 }
 
-pub fn push_alert(home: &Path, alert: PendingAlert) {
-    let mut alerts = load_alerts(home);
-    alerts.push(alert.clone());
-    save_alerts(home, &alerts);
-
+fn append_audit_event(
+    home: &Path,
+    severity: &str,
+    event: &str,
+    server: &str,
+    tool: &str,
+    detail: &str,
+) {
     let log_path = home.join(".config/agentgate/audit.jsonl");
     if let Some(parent) = log_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
         let ev = serde_json::json!({
-            "ts": alert.ts,
-            "severity": alert.severity,
-            "event": format!("{}_alert", alert.source.replace('-', "_")),
-            "server": alert.rule_id,
-            "tool": alert.target,
-            "detail": alert.title
+            "ts": Utc::now().to_rfc3339(),
+            "severity": severity,
+            "event": event,
+            "server": server,
+            "tool": tool,
+            "detail": detail
         });
         let _ = writeln!(f, "{ev}");
     }
+}
+
+pub fn push_alert(home: &Path, alert: PendingAlert) {
+    let mut alerts = load_alerts(home);
+    alerts.push(alert.clone());
+    save_alerts(home, &alerts);
+
+    append_audit_event(
+        home,
+        &alert.severity,
+        &format!("{}_alert", alert.source.replace('-', "_")),
+        &alert.rule_id,
+        &alert.target,
+        &alert.title,
+    );
 
     #[cfg(target_os = "linux")]
-    {
+    if alert.severity == "CRITICAL" {
         let body = format!("[{}] {}\n{}", alert.rule_id, alert.title, alert.target);
         let _ = Command::new("notify-send")
             .args([
                 "-u",
-                if alert.severity == "CRITICAL" {
-                    "critical"
-                } else {
-                    "normal"
-                },
+                "critical",
                 "-a",
                 "AgentGate",
                 "AgentGate Real-Time Guard",
@@ -208,14 +222,21 @@ fn run_user_guard() -> ExitCode {
     // Background outbound network monitor (user-space, zero sudo required)
     let net_home = home.clone();
     std::thread::spawn(move || {
-        let mut seen_conns: HashSet<(u32, String, u16)> = HashSet::new();
+        const NET_ALERT_COOLDOWN: Duration = Duration::from_secs(600);
+        let mut seen_conns: HashMap<(String, String), Instant> = HashMap::new();
         loop {
             let pol = policy::load_policy(&net_home);
             let conns = net_monitor::collect_live_connections(&net_home);
+            let now = Instant::now();
             for c in conns {
                 if c.status == "BLOCKED_C2" || (pol.net_prompt_unknown && c.status == "PROMPT") {
-                    let key = (c.pid, c.remote_ip.clone(), c.remote_port);
-                    if seen_conns.insert(key) {
+                    let key = (c.comm.clone(), c.remote_ip.clone());
+                    let should_alert = match seen_conns.get(&key) {
+                        Some(prev) => now.duration_since(*prev) >= NET_ALERT_COOLDOWN,
+                        None => true,
+                    };
+                    if should_alert {
+                        seen_conns.insert(key, now);
                         let is_c2 = c.status == "BLOCKED_C2";
                         push_alert(
                             &net_home,
@@ -256,7 +277,7 @@ fn run_user_guard() -> ExitCode {
                 }
             }
             if seen_conns.len() > 2000 {
-                seen_conns.clear();
+                seen_conns.retain(|_, ts| now.duration_since(*ts) < NET_ALERT_COOLDOWN);
             }
             std::thread::sleep(Duration::from_secs(2));
         }
@@ -285,25 +306,13 @@ fn run_user_guard() -> ExitCode {
             let is_drop = in_drop_zone(&home, &path, &live_pol);
 
             if is_ai_config_file(&path) && !is_drop {
-                let id = format!("cfg_{}", Utc::now().format("%Y%m%d%H%M%S%3f"));
-                push_alert(
+                append_audit_event(
                     &home,
-                    PendingAlert {
-                        id,
-                        ts: Utc::now().to_rfc3339(),
-                        severity: "WARN".to_string(),
-                        source: "inotify".to_string(),
-                        rule_id: "AG-GUARD-CFG".to_string(),
-                        title: "AI client configuration file modified".to_string(),
-                        target: path.display().to_string(),
-                        pid: None,
-                        process_tree: None,
-                        quarantine_id: None,
-                        binary_name: None,
-                        remote_ip: None,
-                        remote_port: None,
-                        acked: false,
-                    },
+                    "WARN",
+                    "inotify_config_modified",
+                    "AG-GUARD-CFG",
+                    &path.display().to_string(),
+                    "AI client configuration file modified",
                 );
                 continue;
             }

@@ -41,6 +41,20 @@ pub struct LiveConnection {
     pub process_tree: String,
 }
 
+pub fn is_local_or_fake_ip(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    let is_benchmark_fake_ip = o[0] == 198 && (o[1] == 18 || o[1] == 19); // RFC 2544 / Clash Fake-IP
+    let is_cgnat_tailscale = o[0] == 100 && (o[1] & 0xc0) == 64; // RFC 6598 CGNAT / Tailscale
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || is_benchmark_fake_ip
+        || is_cgnat_tailscale
+}
+
 #[allow(dead_code)]
 pub fn decode_proc_ipv4(hex_addr: &str) -> Option<(Ipv4Addr, u16)> {
     let (ip_hex, port_hex) = hex_addr.split_once(':')?;
@@ -139,7 +153,9 @@ pub fn collect_live_connections(home: &Path) -> Vec<LiveConnection> {
             }
 
             let lineage = proc_tree::inspect_pid(*pid);
-            let is_c2 = malicious_ips.contains(&ip) || manual_blocked.contains(&ip_str);
+            let is_local_fake = is_local_or_fake_ip(ip);
+            let is_c2 =
+                !is_local_fake && (malicious_ips.contains(&ip) || manual_blocked.contains(&ip_str));
             let explicitly_allowed = pol
                 .allowed_net_rules
                 .iter()
@@ -149,9 +165,9 @@ pub fn collect_live_connections(home: &Path) -> Vec<LiveConnection> {
 
             let status = if is_c2 {
                 "BLOCKED_C2"
-            } else if explicitly_allowed || is_trusted_bin {
+            } else if is_local_fake || explicitly_allowed || is_trusted_bin {
                 "ALLOWED"
-            } else if is_suspicious_script || (lineage.ai_origin.is_some() && !ip.is_private()) {
+            } else if is_suspicious_script {
                 "PROMPT"
             } else {
                 "OBSERVED"
@@ -304,5 +320,18 @@ mod tests {
         assert!(is_safe_to_kill(99999, "gnome-shell").is_err());
         assert!(is_safe_to_kill(99999, "agentgate").is_err());
         assert!(is_safe_to_kill(99999, "suspicious_bin").is_ok());
+    }
+
+    #[test]
+    fn classifies_local_cgnat_and_proxy_fake_ips() {
+        assert!(is_local_or_fake_ip(Ipv4Addr::new(198, 18, 6, 137)));
+        assert!(is_local_or_fake_ip(Ipv4Addr::new(198, 19, 255, 1)));
+        assert!(is_local_or_fake_ip(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(is_local_or_fake_ip(Ipv4Addr::new(100, 100, 100, 100)));
+        assert!(is_local_or_fake_ip(Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(is_local_or_fake_ip(Ipv4Addr::new(10, 0, 0, 1)));
+        assert!(is_local_or_fake_ip(Ipv4Addr::new(192, 168, 1, 1)));
+        assert!(!is_local_or_fake_ip(Ipv4Addr::new(1, 1, 1, 1)));
+        assert!(!is_local_or_fake_ip(Ipv4Addr::new(198, 51, 100, 42)));
     }
 }

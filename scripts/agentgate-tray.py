@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AgentGate v1.1 Native Ubuntu Top-Bar Tray & Smart Huorong-Style Interactive Popup."""
+"""AgentGate v1.1.1 Native Ubuntu Top-Bar Tray & Smart Huorong-Style Interactive Popup."""
 import json
 import os
 import signal
@@ -15,6 +15,35 @@ from gi.repository import AyatanaAppIndicator3, Gdk, GLib, Gtk
 
 API_BASE = os.environ.get("AGENTGATE_UI_URL", "http://127.0.0.1:17654")
 ICON_DIR = Path.home() / ".local/share/agentgate/icons"
+PREFS_PATH = Path.home() / ".config/agentgate/tray_prefs.json"
+
+
+def load_prefs():
+    try:
+        if PREFS_PATH.exists():
+            data = json.loads(PREFS_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {"silent_mode": False}
+
+
+def save_prefs(prefs):
+    try:
+        PREFS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        PREFS_PATH.write_text(json.dumps(prefs, indent=2) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def is_popup_worthy(alert):
+    return (
+        alert.get("severity") == "CRITICAL"
+        or bool(alert.get("quarantine_id"))
+        or alert.get("source") in ("ebpf-lsm", "fanotify", "simulate")
+        or alert.get("rule_id") == "NET-C2-BLOCK"
+    )
 
 SVG_TEMPLATE = """<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
   <path d="M32 6 L54 14 V31 C54 45 44 54 32 59 C20 54 10 45 10 31 V14 Z" fill="{fill}" stroke="#0b1017" stroke-width="3"/>
@@ -81,6 +110,9 @@ class AgentGateTray:
         )
 
         self.seen_alert_ids = set()
+        self.initialized = False
+        self.active_popup = None
+        self.silent_mode = bool(load_prefs().get("silent_mode", False))
         self.indicator = AyatanaAppIndicator3.Indicator.new(
             "agentgate-tray",
             str(ICON_DIR / "shield-ok.svg"),
@@ -91,9 +123,15 @@ class AgentGateTray:
         self.indicator.set_icon_full("shield-ok", "AgentGate Security")
 
         self.menu = Gtk.Menu()
-        self.status_item = Gtk.MenuItem(label="AgentGate v1.1 · Connecting...")
+        self.status_item = Gtk.MenuItem(label="AgentGate v1.1.1 · Connecting...")
         self.status_item.set_sensitive(False)
         self.menu.append(self.status_item)
+        self.menu.append(Gtk.SeparatorMenuItem())
+
+        self.silent_item = Gtk.CheckMenuItem(label="免打扰模式 (Silent / DND)")
+        self.silent_item.set_active(self.silent_mode)
+        self.silent_item.connect("toggled", self.on_toggle_silent)
+        self.menu.append(self.silent_item)
         self.menu.append(Gtk.SeparatorMenuItem())
 
         for label, cb in [
@@ -135,25 +173,49 @@ class AgentGateTray:
             h_cnt = (feeds or {}).get("sha256_count", 0)
             ip_cnt = (feeds or {}).get("malicious_ip_count", 0)
             self.status_item.set_label(
-                f"AgentGate v1.1 · {verdict} ({h_cnt} hash / {ip_cnt} IP)"
+                f"AgentGate v1.1.1 · {verdict} ({h_cnt} hash / {ip_cnt} IP)"
             )
         else:
-            self.status_item.set_label("AgentGate v1.1 · Cockpit offline")
+            self.status_item.set_label("AgentGate v1.1.1 · Cockpit offline")
 
         alerts = api_get("/api/alerts")
         if isinstance(alerts, list):
+            if not self.initialized:
+                for a in alerts:
+                    aid = a.get("id")
+                    if aid:
+                        self.seen_alert_ids.add(aid)
+                self.initialized = True
+                return False
+
             for a in alerts:
                 aid = a.get("id")
-                if not a.get("acked") and aid and aid not in self.seen_alert_ids:
-                    self.seen_alert_ids.add(aid)
+                if a.get("acked") or not aid or aid in self.seen_alert_ids:
+                    continue
+                self.seen_alert_ids.add(aid)
+                if (
+                    is_popup_worthy(a)
+                    and (not self.silent_mode or a.get("source") == "simulate")
+                    and self.active_popup is None
+                ):
                     self.show_threat_popup(a)
+                    break
         return False
+
+    def on_toggle_silent(self, item):
+        self.silent_mode = bool(item.get_active())
+        prefs = load_prefs()
+        prefs["silent_mode"] = self.silent_mode
+        save_prefs(prefs)
+
+    def _on_popup_destroy(self, _):
+        self.active_popup = None
 
     def open_cockpit(self, _):
         webbrowser.open(API_BASE)
 
     def update_feeds(self, _):
-        self.status_item.set_label("AgentGate v1.1 · Updating feeds...")
+        self.status_item.set_label("AgentGate v1.1.1 · Updating feeds...")
         res = api_post("/api/feeds/update", {})
         if res and "sha256_count" in res:
             self.status_item.set_label(
@@ -186,6 +248,14 @@ class AgentGateTray:
         is_net = src in ("net-guard", "ebpf-lsm", "fanotify", "simulate")
 
         win = Gtk.Window(title="AgentGate 安全提醒" if is_warn else "AgentGate 实时拦截警报")
+        self.active_popup = win
+        win.connect("destroy", self._on_popup_destroy)
+
+        def on_delete_event(_, __):
+            api_post("/api/alerts/ack", {"id": alert["id"]})
+            return False
+
+        win.connect("delete-event", on_delete_event)
         win.get_style_context().add_class("ag-popup-warn" if is_warn else "ag-popup")
         win.set_default_size(480, 235)
         win.set_position(Gtk.WindowPosition.CENTER)

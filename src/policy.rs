@@ -12,10 +12,6 @@ pub struct NetRule {
     pub action: String, // ALLOW | BLOCK
 }
 
-fn default_true() -> bool {
-    true
-}
-
 fn default_trusted_net_binaries() -> Vec<String> {
     [
         "chrome",
@@ -30,8 +26,18 @@ fn default_trusted_net_binaries() -> Vec<String> {
         "telegram-deskto",
         "ssh",
         "git",
+        "git-remote-http",
+        "git-remote-https",
         "cargo",
         "rustc",
+        "python3",
+        "node",
+        "go",
+        "npm",
+        "pnpm",
+        "uv",
+        "colab",
+        "ChatGPT",
         "gh",
         "dockerd",
         "containerd",
@@ -57,7 +63,7 @@ fn default_trusted_net_binaries() -> Vec<String> {
 pub struct HipsPolicy {
     pub enforcement_mode: String, // enforce | monitor
     pub auto_quarantine: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub net_prompt_unknown: bool,
     #[serde(default)]
     pub net_strict_kernel: bool,
@@ -80,7 +86,7 @@ impl Default for HipsPolicy {
         Self {
             enforcement_mode: "enforce".to_string(),
             auto_quarantine: true,
-            net_prompt_unknown: true,
+            net_prompt_unknown: false,
             net_strict_kernel: false,
             protected_paths: vec![
                 "~/.ssh".into(),
@@ -227,6 +233,11 @@ pub fn block_ip(home: &Path, ip: &str) -> Result<HipsPolicy, String> {
         .trim()
         .parse()
         .map_err(|_| format!("Invalid IPv4 address: {ip}"))?;
+    if crate::net_monitor::is_local_or_fake_ip(parsed) {
+        return Err(format!(
+            "Refusing to block loopback, private, CGNAT/Tailscale, or proxy Fake-IP (198.18.0.0/15) address: {parsed}"
+        ));
+    }
     let s = parsed.to_string();
     let mut pol = load_policy(home);
     if !pol.blocked_ips.iter().any(|x| x == &s) {
@@ -365,12 +376,14 @@ mod tests {
         let p0 = load_policy(home);
         assert_eq!(p0.enforcement_mode, "enforce");
         assert!(p0.auto_quarantine);
-        assert!(p0.net_prompt_unknown);
+        assert!(!p0.net_prompt_unknown);
 
         let p1 = trust_binary(home, "/usr/bin/mytool").unwrap();
         assert!(p1.trusted_binaries.contains(&"mytool".to_string()));
         assert!(p1.trusted_net_binaries.contains(&"mytool".to_string()));
 
+        assert!(block_ip(home, "198.18.6.137").is_err());
+        assert!(block_ip(home, "127.0.0.1").is_err());
         let p2 = block_ip(home, "198.51.100.42").unwrap();
         assert!(p2.blocked_ips.contains(&"198.51.100.42".to_string()));
 
