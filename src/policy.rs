@@ -62,7 +62,10 @@ fn default_trusted_net_binaries() -> Vec<String> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HipsPolicy {
     pub enforcement_mode: String, // enforce | monitor
+    #[serde(default)]
     pub auto_quarantine: bool,
+    #[serde(default)]
+    pub ai_guard_drop_zones: bool,
     #[serde(default)]
     pub net_prompt_unknown: bool,
     #[serde(default)]
@@ -86,6 +89,7 @@ impl Default for HipsPolicy {
         Self {
             enforcement_mode: "enforce".to_string(),
             auto_quarantine: true,
+            ai_guard_drop_zones: false,
             net_prompt_unknown: false,
             net_strict_kernel: false,
             protected_paths: vec![

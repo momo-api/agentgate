@@ -1,13 +1,16 @@
 #[cfg(target_os = "linux")]
 use crate::proc_tree;
 use crate::{config, feeds, policy};
+#[cfg(target_os = "linux")]
 use chrono::Utc;
 use colored::Colorize;
 use serde::Serialize;
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
 use std::collections::HashSet;
+#[cfg(target_os = "linux")]
 use std::fs::{self, OpenOptions};
+#[cfg(target_os = "linux")]
 use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -137,6 +140,8 @@ pub struct NetMonitorCache {
     ip_feed_mtime: Option<SystemTime>,
     #[cfg(target_os = "linux")]
     inode_cache: HashMap<u64, (u32, String)>,
+    #[cfg(target_os = "linux")]
+    lineage_cache: HashMap<u32, (String, proc_tree::ProcessLineage)>,
     last_snapshot_json: String,
 }
 
@@ -157,6 +162,8 @@ impl NetMonitorCache {
             ip_feed_mtime: None,
             #[cfg(target_os = "linux")]
             inode_cache: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            lineage_cache: HashMap::new(),
             last_snapshot_json: String::new(),
         }
     }
@@ -229,16 +236,25 @@ impl NetMonitorCache {
                     .extend(build_inode_pid_map_filtered(&missing));
             }
             let mut seen = HashSet::new();
+            let mut active_pids = HashSet::new();
             for (ip, port, state, inode) in raw_entries {
                 let Some((pid, comm)) = self.inode_cache.get(&inode) else {
                     continue;
                 };
+                active_pids.insert(*pid);
                 let ip_str = ip.to_string();
                 if !seen.insert((*pid, ip_str.clone(), port)) {
                     continue;
                 }
 
-                let lineage = proc_tree::inspect_pid(*pid);
+                let lineage = match self.lineage_cache.get(pid) {
+                    Some((cached_comm, lin)) if cached_comm == comm => lin.clone(),
+                    _ => {
+                        let lin = proc_tree::inspect_pid(*pid);
+                        self.lineage_cache.insert(*pid, (comm.clone(), lin.clone()));
+                        lin
+                    }
+                };
                 let is_local_fake = is_local_or_fake_ip(ip);
                 let is_c2 = !is_local_fake
                     && (self.malicious_ips.contains(&ip) || manual_blocked.contains(&ip_str));
@@ -272,6 +288,10 @@ impl NetMonitorCache {
                     process_tree: lineage.summary,
                 });
             }
+            self.lineage_cache
+                .retain(|pid, _| active_pids.contains(pid));
+        } else {
+            self.lineage_cache.clear();
         }
 
         out.sort_by(|a, b| {

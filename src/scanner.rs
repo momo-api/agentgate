@@ -66,6 +66,14 @@ pub struct ScanReport {
     pub ai_verdict: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ai_judge: Option<AiJudgeResult>,
+    #[serde(default)]
+    pub ai_downgraded: bool,
+}
+
+pub fn is_hard_static_finding(rule_id: &str) -> bool {
+    rule_id == "FEED-SHA256"
+        || rule_id.starts_with("YARA:")
+        || matches!(rule_id, "AG-011" | "AG-012" | "AG-013" | "AG-014")
 }
 
 fn dir_or_file_mtime(path: &Path) -> Option<SystemTime> {
@@ -305,6 +313,18 @@ impl ScanEngine {
 
         let mut ai_verdict = None;
         let mut ai_judge_res = None;
+        let mut ai_downgraded = false;
+        let static_hard_hits = findings
+            .iter()
+            .filter(|f| is_hard_static_finding(&f.rule_id))
+            .count();
+        let static_soft_hits = findings
+            .iter()
+            .filter(|f| {
+                !is_hard_static_finding(&f.rule_id)
+                    && matches!(f.severity, Severity::Critical | Severity::High)
+            })
+            .count();
         if let Some(cfg) = ai {
             ai_samples.sort_by_key(|(name, _)| {
                 let l = name.to_lowercase();
@@ -316,9 +336,16 @@ impl ScanEngine {
                     2
                 }
             });
-            let res = ai_judge::judge_code_samples(cfg, &ai_samples)?;
+            let res = ai_judge::judge_code_samples(
+                cfg,
+                &config::home_dir(),
+                &ai_samples,
+                static_soft_hits,
+                static_hard_hits,
+            )?;
             let v_up = res.verdict.to_uppercase();
             ai_verdict = Some(v_up.clone());
+            ai_downgraded = res.downgrade_soft_static && static_hard_hits == 0;
             let had_findings = !res.findings.is_empty();
             for af in &res.findings {
                 let sev = match af.severity.to_uppercase().as_str() {
@@ -354,7 +381,7 @@ impl ScanEngine {
             ai_judge_res = Some(res);
         }
 
-        if auto_quarantine {
+        if auto_quarantine && !ai_downgraded {
             for (p, (rid, reason)) in critical_paths {
                 if let Ok(entry) = quarantine::quarantine_file(&p, &rid, &reason) {
                     quarantined_files.push(format!("{} -> {}", entry.original_path, entry.id));
@@ -367,7 +394,9 @@ impl ScanEngine {
         let has_critical = findings.iter().any(|f| f.severity == Severity::Critical)
             || ai_verdict.as_deref() == Some("MALICIOUS");
         let has_warn = !findings.is_empty() || ai_verdict.as_deref() == Some("SUSPICIOUS");
-        let verdict = if has_critical {
+        let verdict = if ai_downgraded {
+            "WARN"
+        } else if has_critical {
             "BLOCK"
         } else if has_warn {
             "WARN"
@@ -393,6 +422,7 @@ impl ScanEngine {
             external_domains,
             ai_verdict,
             ai_judge: ai_judge_res,
+            ai_downgraded,
         })
     }
 }
@@ -709,5 +739,15 @@ rules:
             engine.scan_path(dirty.path(), None, false).unwrap().verdict,
             "BLOCK"
         );
+    }
+
+    #[test]
+    fn classifies_hard_vs_soft_static_findings() {
+        assert!(is_hard_static_finding("FEED-SHA256"));
+        assert!(is_hard_static_finding("YARA:AG_YARA_EICAR_Test"));
+        assert!(is_hard_static_finding("AG-012"));
+        assert!(is_hard_static_finding("AG-014"));
+        assert!(!is_hard_static_finding("AG-001"));
+        assert!(!is_hard_static_finding("AG-006"));
     }
 }

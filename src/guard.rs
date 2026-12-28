@@ -1,4 +1,4 @@
-use crate::{config, net_monitor, policy, quarantine, scanner};
+use crate::{ai_judge, config, net_monitor, policy, quarantine, scanner};
 use chrono::Utc;
 use colored::Colorize;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -10,8 +10,17 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::process::Command;
 use std::process::ExitCode;
-use std::sync::mpsc;
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
+
+static ALERT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+const MAX_AUDIT_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_AUDIT_KEEP_LINES: usize = 3000;
+const MAX_AI_GUARD_FILE_BYTES: u64 = 64 * 1024;
+
+fn alert_lock() -> &'static Mutex<()> {
+    ALERT_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingAlert {
@@ -61,7 +70,29 @@ pub fn save_alerts(home: &Path, alerts: &[PendingAlert]) {
         alerts
     };
     if let Ok(raw) = serde_json::to_string_pretty(slice) {
-        let _ = fs::write(p, format!("{raw}\n"));
+        let tmp = p.with_extension(format!("tmp.{}", std::process::id()));
+        if fs::write(&tmp, format!("{raw}\n")).is_ok() {
+            let _ = fs::rename(&tmp, &p);
+        }
+    }
+}
+
+fn rotate_audit_log_if_needed(log_path: &Path) {
+    let Ok(meta) = fs::metadata(log_path) else {
+        return;
+    };
+    if meta.len() <= MAX_AUDIT_BYTES {
+        return;
+    }
+    let Ok(raw) = fs::read_to_string(log_path) else {
+        return;
+    };
+    let lines: Vec<&str> = raw.lines().collect();
+    let start = lines.len().saturating_sub(MAX_AUDIT_KEEP_LINES);
+    let trimmed = lines[start..].join("\n") + "\n";
+    let tmp = log_path.with_extension("jsonl.tmp");
+    if fs::write(&tmp, trimmed).is_ok() {
+        let _ = fs::rename(&tmp, log_path);
     }
 }
 
@@ -77,6 +108,7 @@ fn append_audit_event(
     if let Some(parent) = log_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
+    rotate_audit_log_if_needed(&log_path);
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
         let ev = serde_json::json!({
             "ts": Utc::now().to_rfc3339(),
@@ -91,9 +123,12 @@ fn append_audit_event(
 }
 
 pub fn push_alert(home: &Path, alert: PendingAlert) {
-    let mut alerts = load_alerts(home);
-    alerts.push(alert.clone());
-    save_alerts(home, &alerts);
+    {
+        let _guard = alert_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let mut alerts = load_alerts(home);
+        alerts.push(alert.clone());
+        save_alerts(home, &alerts);
+    }
 
     append_audit_event(
         home,
@@ -123,6 +158,7 @@ pub fn push_alert(home: &Path, alert: PendingAlert) {
 }
 
 pub fn ack_alert(home: &Path, id: &str) -> bool {
+    let _guard = alert_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut alerts = load_alerts(home);
     let mut found = false;
     for a in &mut alerts {
@@ -135,6 +171,22 @@ pub fn ack_alert(home: &Path, id: &str) -> bool {
         save_alerts(home, &alerts);
     }
     found
+}
+
+pub fn is_drop_zone_ai_artifact(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    name == "skill.md"
+        || name.ends_with("_skill.md")
+        || name.ends_with("-skill.md")
+        || name == ".cursorrules"
+        || name.ends_with(".mdc")
+        || (name.contains("mcp") && name.ends_with(".json"))
+        || (name.contains("prompt") && name.ends_with(".md"))
+        || (name.contains("agent") && name.ends_with(".md"))
 }
 
 fn is_ignored_path(path: &Path, vault: &Path) -> bool {
@@ -295,7 +347,85 @@ fn run_user_guard() -> ExitCode {
             if seen_conns.len() > 2000 {
                 seen_conns.retain(|_, ts| now.duration_since(*ts) < NET_ALERT_COOLDOWN);
             }
-            std::thread::sleep(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_secs(10));
+        }
+    });
+
+    // Dedicated non-blocking async AI worker for newly dropped AI artifacts (SKILL.md / MCP JSON)
+    let (ai_tx, ai_rx) = mpsc::sync_channel::<PathBuf>(8);
+    let ai_home = home.clone();
+    std::thread::spawn(move || {
+        while let Ok(path) = ai_rx.recv() {
+            if !path.is_file() {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let fname = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("artifact")
+                .to_string();
+            let cfg = config::resolve_ai_config(None, None, None);
+            match ai_judge::judge_code_samples(&cfg, &ai_home, &[(fname, text)], 0, 0) {
+                Ok(res) if res.verdict == "MALICIOUS" => {
+                    let live_pol = policy::load_policy(&ai_home);
+                    let mut q_id = None;
+                    let mut title = format!("AI Guard blocked stealth threat: {}", res.reason);
+                    if live_pol.auto_quarantine
+                        && let Ok(entry) = quarantine::quarantine_file_in(
+                            &ai_home,
+                            &path,
+                            "AG-AI-GUARD",
+                            &res.reason,
+                        )
+                    {
+                        q_id = Some(entry.id.clone());
+                        title = format!("AI Guard auto-quarantined stealth threat: {}", res.reason);
+                        eprintln!(
+                            "[agentgate-guard] AI QUARANTINED {} -> {}",
+                            path.display(),
+                            entry.id
+                        );
+                    }
+                    push_alert(
+                        &ai_home,
+                        PendingAlert {
+                            id: format!("aig_{}", Utc::now().format("%Y%m%d%H%M%S%3f")),
+                            ts: Utc::now().to_rfc3339(),
+                            severity: "CRITICAL".to_string(),
+                            source: "ai-guard".to_string(),
+                            rule_id: "AG-AI-GUARD".to_string(),
+                            title,
+                            target: path.display().to_string(),
+                            pid: None,
+                            process_tree: Some(format!("{} ({})", res.provider, res.model_used)),
+                            quarantine_id: q_id,
+                            binary_name: None,
+                            remote_ip: None,
+                            remote_port: None,
+                            acked: false,
+                        },
+                    );
+                }
+                Ok(res) => {
+                    append_audit_event(
+                        &ai_home,
+                        "INFO",
+                        "ai_guard_checked",
+                        "AG-AI-GUARD",
+                        &path.display().to_string(),
+                        &format!(
+                            "verdict={} cached={} reason={}",
+                            res.verdict, res.cached, res.reason
+                        ),
+                    );
+                }
+                Err(e) => {
+                    eprintln!("[agentgate-guard] async AI check skipped: {e}");
+                }
+            }
         }
     });
 
@@ -341,49 +471,57 @@ fn run_user_guard() -> ExitCode {
                 }
                 None => scanner::scan_path_full(&path, None, None, None, false).ok(),
             };
-            if let Some(report) = report_opt
-                && report.verdict == "BLOCK"
-                && let Some(top) = report.findings.first()
-            {
-                let mut q_id = None;
-                let mut title = format!("Blocked threat: {}", top.title);
-                if live_pol.auto_quarantine && is_drop {
-                    match quarantine::quarantine_file_in(&home, &path, &top.rule_id, &top.title) {
-                        Ok(entry) => {
-                            q_id = Some(entry.id.clone());
-                            title = format!("Auto-quarantined: {}", top.title);
-                            eprintln!(
-                                "[agentgate-guard] QUARANTINED {} ({}) -> {}",
-                                path.display(),
-                                top.rule_id,
-                                entry.id
-                            );
-                        }
-                        Err(e) => {
-                            eprintln!("[agentgate-guard] quarantine failed: {e}");
+            if let Some(report) = report_opt {
+                if report.verdict == "BLOCK"
+                    && let Some(top) = report.findings.first()
+                {
+                    let mut q_id = None;
+                    let mut title = format!("Blocked threat: {}", top.title);
+                    if live_pol.auto_quarantine && is_drop {
+                        match quarantine::quarantine_file_in(&home, &path, &top.rule_id, &top.title)
+                        {
+                            Ok(entry) => {
+                                q_id = Some(entry.id.clone());
+                                title = format!("Auto-quarantined: {}", top.title);
+                                eprintln!(
+                                    "[agentgate-guard] QUARANTINED {} ({}) -> {}",
+                                    path.display(),
+                                    top.rule_id,
+                                    entry.id
+                                );
+                            }
+                            Err(e) => {
+                                eprintln!("[agentgate-guard] quarantine failed: {e}");
+                            }
                         }
                     }
+                    let id = format!("rt_{}", Utc::now().format("%Y%m%d%H%M%S%3f"));
+                    push_alert(
+                        &home,
+                        PendingAlert {
+                            id,
+                            ts: Utc::now().to_rfc3339(),
+                            severity: "CRITICAL".to_string(),
+                            source: "inotify".to_string(),
+                            rule_id: top.rule_id.clone(),
+                            title,
+                            target: path.display().to_string(),
+                            pid: None,
+                            process_tree: None,
+                            quarantine_id: q_id,
+                            binary_name: None,
+                            remote_ip: None,
+                            remote_port: None,
+                            acked: false,
+                        },
+                    );
+                } else if is_drop
+                    && live_pol.ai_guard_drop_zones
+                    && is_drop_zone_ai_artifact(&path)
+                    && fs::metadata(&path).is_ok_and(|m| m.len() <= MAX_AI_GUARD_FILE_BYTES)
+                {
+                    let _ = ai_tx.try_send(path.clone());
                 }
-                let id = format!("rt_{}", Utc::now().format("%Y%m%d%H%M%S%3f"));
-                push_alert(
-                    &home,
-                    PendingAlert {
-                        id,
-                        ts: Utc::now().to_rfc3339(),
-                        severity: "CRITICAL".to_string(),
-                        source: "inotify".to_string(),
-                        rule_id: top.rule_id.clone(),
-                        title,
-                        target: path.display().to_string(),
-                        pid: None,
-                        process_tree: None,
-                        quarantine_id: q_id,
-                        binary_name: None,
-                        remote_ip: None,
-                        remote_port: None,
-                        acked: false,
-                    },
-                );
             }
         }
     }
@@ -548,5 +686,54 @@ pub fn run_guard(mode: &str) -> ExitCode {
             );
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn recognizes_drop_zone_ai_artifacts() {
+        assert!(is_drop_zone_ai_artifact(Path::new("/tmp/SKILL.md")));
+        assert!(is_drop_zone_ai_artifact(Path::new(
+            "/tmp/stealth_test_SKILL.md"
+        )));
+        assert!(is_drop_zone_ai_artifact(Path::new("/tmp/.cursorrules")));
+        assert!(is_drop_zone_ai_artifact(Path::new("/tmp/foo.mdc")));
+        assert!(is_drop_zone_ai_artifact(Path::new(
+            "/tmp/my_mcp_config.json"
+        )));
+        assert!(!is_drop_zone_ai_artifact(Path::new("/tmp/photo.png")));
+        assert!(!is_drop_zone_ai_artifact(Path::new("/tmp/notes.txt")));
+    }
+
+    #[test]
+    fn atomic_alerts_save_and_ack_round_trip() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        save_alerts(
+            home,
+            &[PendingAlert {
+                id: "t1".into(),
+                ts: Utc::now().to_rfc3339(),
+                severity: "CRITICAL".into(),
+                source: "ai-guard".into(),
+                rule_id: "AG-AI-GUARD".into(),
+                title: "Test".into(),
+                target: "/tmp/SKILL.md".into(),
+                pid: None,
+                process_tree: None,
+                quarantine_id: None,
+                binary_name: None,
+                remote_ip: None,
+                remote_port: None,
+                acked: false,
+            }],
+        );
+        assert!(ack_alert(home, "t1"));
+        assert!(load_alerts(home)[0].acked);
+        assert!(!ack_alert(home, "missing"));
     }
 }

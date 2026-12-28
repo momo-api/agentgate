@@ -9,6 +9,11 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
+const MAX_CONCURRENT_CONNS: usize = 24;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 
@@ -240,7 +245,7 @@ fn handle_client(mut stream: TcpStream) {
             match protect::read_pin_diff(&home, &pin) {
                 Ok((old_s, new_s)) => {
                     let ai_cfg = config::resolve_ai_config(None, None, None);
-                    match ai_judge::judge_schema_diff(&ai_cfg, &pin, &old_s, &new_s) {
+                    match ai_judge::judge_schema_diff(&ai_cfg, &home, &pin, &old_s, &new_s) {
                         Ok(res) => json_ok(
                             &mut stream,
                             &serde_json::to_string(&res).unwrap_or_else(|_| "{}".into()),
@@ -316,6 +321,9 @@ fn handle_client(mut stream: TcpStream) {
                 }
                 if let Some(aq) = v.get("auto_quarantine").and_then(|x| x.as_bool()) {
                     pol.auto_quarantine = aq;
+                }
+                if let Some(ag) = v.get("ai_guard_drop_zones").and_then(|x| x.as_bool()) {
+                    pol.ai_guard_drop_zones = ag;
                 }
             }
             let _ = policy::save_policy(&home, &pol);
@@ -486,11 +494,27 @@ pub fn run_ui(port: u16) -> ExitCode {
         }
     };
     eprintln!(
-        "AgentGate Security Cockpit v{} listening on http://{addr} (local-only)",
+        "AgentGate Security Cockpit v{} listening on http://{addr} (local-only, multi-threaded)",
         env!("CARGO_PKG_VERSION")
     );
-    for stream in listener.incoming().flatten() {
-        handle_client(stream);
+    for mut stream in listener.incoming().flatten() {
+        let cur = ACTIVE_CONNS.fetch_add(1, Ordering::AcqRel);
+        if cur >= MAX_CONCURRENT_CONNS {
+            ACTIVE_CONNS.fetch_sub(1, Ordering::AcqRel);
+            write_response(
+                &mut stream,
+                "503 Service Unavailable",
+                "application/json",
+                r#"{"error":"Too many concurrent requests"}"#,
+            );
+            continue;
+        }
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+        std::thread::spawn(move || {
+            handle_client(stream);
+            ACTIVE_CONNS.fetch_sub(1, Ordering::AcqRel);
+        });
     }
     ExitCode::SUCCESS
 }
