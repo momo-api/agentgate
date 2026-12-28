@@ -112,7 +112,7 @@ class AgentGateTray:
         self.seen_alert_ids = set()
         self.initialized = False
         self.active_popup = None
-        self.current_version = "1.3.1"
+        self.current_version = "1.3.2"
         self.latest_update = None
         self._poll_count = 0
         self.silent_mode = bool(load_prefs().get("silent_mode", False))
@@ -285,7 +285,8 @@ class AgentGateTray:
         sev = alert.get("severity", "CRITICAL")
         src = alert.get("source", "")
         is_warn = sev == "WARN" and not alert.get("quarantine_id")
-        is_net = src in ("net-guard", "ebpf-lsm", "fanotify", "simulate")
+        is_vault = alert.get("rule_id") in ("EBPF-VAULT", "EBPF-EXEC")
+        is_net = (not is_vault) and src in ("net-guard", "ebpf-lsm", "fanotify", "simulate")
 
         win = Gtk.Window(title="AgentGate 安全提醒" if is_warn else "AgentGate 实时拦截警报")
         self.active_popup = win
@@ -362,6 +363,27 @@ class AgentGateTray:
 
             b_res.connect("clicked", on_res)
             btn_row.pack_start(b_res, True, True, 0)
+        elif is_vault:
+            b_keep = Gtk.Button(label="保持拦截 (Keep Blocked)")
+            b_keep.get_style_context().add_class("ag-danger")
+            b_keep.connect("clicked", lambda _: ack_and_close())
+            btn_row.pack_start(b_keep, True, True, 0)
+
+            b_trust = Gtk.Button(label="信任此程序 (Trust Binary)")
+            b_trust.get_style_context().add_class("ag-blue")
+
+            def on_trust(_):
+                if alert.get("binary_name"):
+                    api_post("/api/policy/trust", {"binary": alert["binary_name"]})
+                ack_and_close()
+
+            b_trust.connect("clicked", on_trust)
+            btn_row.pack_start(b_trust, True, True, 0)
+
+            b_dis = Gtk.Button(label="忽略")
+            b_dis.get_style_context().add_class("ag-sec")
+            b_dis.connect("clicked", lambda _: ack_and_close())
+            btn_row.pack_start(b_dis, False, False, 0)
         elif is_net:
             b_blk = Gtk.Button(label="拉黑 IP 并强杀 (Block & Kill)")
             b_blk.get_style_context().add_class("ag-danger")

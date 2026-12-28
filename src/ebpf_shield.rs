@@ -138,6 +138,114 @@ pub fn print_shield_status(custom_obj: Option<&Path>, json_out: bool) -> ExitCod
     ExitCode::SUCCESS
 }
 
+/// Expand configured `protected_paths` into ONLY truly sensitive credential files.
+/// Never returns directory inodes (e.g. `~/.ssh`) or public/non-secret metadata
+/// (`known_hosts`, `*.pub`, `~/.ssh/config`, `~/.aws/config`, `~/.gnupg/pubring.*`),
+/// so benign tools like `curl`, `ls`, or `ssh` are not falsely blocked.
+#[allow(dead_code)]
+pub fn collect_vault_file_targets(home: &Path, protected_paths: &[String]) -> Vec<PathBuf> {
+    let mut targets = Vec::new();
+    for raw in protected_paths {
+        if let Some(dir_raw) = raw.strip_suffix("/*.kdbx") {
+            let dir = crate::policy::expand_tilde(home, dir_raw);
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for e in entries.flatten() {
+                    let fp = e.path();
+                    if fp.is_file()
+                        && fp
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|x| x.eq_ignore_ascii_case("kdbx"))
+                    {
+                        targets.push(fp);
+                    }
+                }
+            }
+            continue;
+        }
+
+        let p = crate::policy::expand_tilde(home, raw);
+        let norm = raw.trim_end_matches('/');
+        if norm == "~/.ssh" {
+            if let Ok(entries) = std::fs::read_dir(&p) {
+                for e in entries.flatten() {
+                    let fp = e.path();
+                    if !fp.is_file() {
+                        continue;
+                    }
+                    let name = fp
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    if name.ends_with(".pub")
+                        || name == "known_hosts"
+                        || name == "known_hosts.old"
+                        || name.contains("known_hosts")
+                        || name == "config"
+                        || name == "environment"
+                    {
+                        continue;
+                    }
+                    targets.push(fp);
+                }
+            }
+        } else if norm == "~/.aws" {
+            if let Ok(entries) = std::fs::read_dir(&p) {
+                for e in entries.flatten() {
+                    let fp = e.path();
+                    if !fp.is_file() {
+                        continue;
+                    }
+                    let name = fp
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    if name == "config" {
+                        continue;
+                    }
+                    targets.push(fp);
+                }
+            }
+        } else if norm == "~/.kube" {
+            if let Ok(entries) = std::fs::read_dir(&p) {
+                for e in entries.flatten() {
+                    let fp = e.path();
+                    if !fp.is_file() {
+                        continue;
+                    }
+                    let name = fp
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    if name == "config" || name.ends_with(".key") || name.ends_with(".pem") {
+                        targets.push(fp);
+                    }
+                }
+            }
+        } else if norm == "~/.gnupg" {
+            let secring = p.join("secring.gpg");
+            if secring.is_file() {
+                targets.push(secring);
+            }
+            let priv_dir = p.join("private-keys-v1.d");
+            if let Ok(entries) = std::fs::read_dir(&priv_dir) {
+                for e in entries.flatten() {
+                    let fp = e.path();
+                    if fp.is_file() {
+                        targets.push(fp);
+                    }
+                }
+            }
+        } else if p.is_file() {
+            targets.push(p);
+        }
+    }
+    targets
+}
+
 #[cfg(target_os = "linux")]
 pub fn run_shield_daemon(bpf_obj: Option<&Path>, mode_override: Option<&str>) -> ExitCode {
     use crate::{guard, policy, proc_tree};
@@ -289,42 +397,22 @@ pub fn run_shield_daemon(bpf_obj: Option<&Path>, mode_override: Option<&str>) ->
             if let Some(m) = bpf.map_mut("PROTECTED_INODES")
                 && let Ok(mut map) = HashMap::<_, u64, u32>::try_from(m)
             {
-                inode_paths.clear();
-                for raw in &pol.protected_paths {
-                    if let Some(dir_raw) = raw.strip_suffix("/*.kdbx") {
-                        let dir = policy::expand_tilde(&home, dir_raw);
-                        if let Ok(entries) = fs::read_dir(&dir) {
-                            for e in entries.flatten() {
-                                let fp = e.path();
-                                if fp
-                                    .extension()
-                                    .and_then(|s| s.to_str())
-                                    .is_some_and(|x| x.eq_ignore_ascii_case("kdbx"))
-                                    && let Ok(meta) = e.metadata()
-                                {
-                                    let _ = map.insert(&meta.ino(), &1u32, 0);
-                                    inode_paths.insert(meta.ino(), fp.display().to_string());
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    let p = policy::expand_tilde(&home, raw);
-                    if let Ok(meta) = fs::metadata(&p) {
-                        let _ = map.insert(&meta.ino(), &1u32, 0);
-                        inode_paths.insert(meta.ino(), p.display().to_string());
-                    }
-                    if p.is_dir()
-                        && let Ok(entries) = fs::read_dir(&p)
-                    {
-                        for e in entries.flatten() {
-                            if let Ok(meta) = e.metadata() {
-                                let _ = map.insert(&meta.ino(), &1u32, 0);
-                                inode_paths.insert(meta.ino(), e.path().display().to_string());
-                            }
-                        }
+                let mut new_inodes: std::collections::HashMap<u64, String> =
+                    std::collections::HashMap::new();
+                for fp in collect_vault_file_targets(&home, &pol.protected_paths) {
+                    if let Ok(meta) = fs::metadata(&fp) {
+                        new_inodes.insert(meta.ino(), fp.display().to_string());
                     }
                 }
+                for old_ino in inode_paths.keys() {
+                    if !new_inodes.contains_key(old_ino) {
+                        let _ = map.remove(old_ino);
+                    }
+                }
+                for ino in new_inodes.keys() {
+                    let _ = map.insert(ino, &1u32, 0);
+                }
+                *inode_paths = new_inodes;
                 eprintln!(
                     "[agentgate-shield] synced {} protected vault inodes & {} trusted comms",
                     inode_paths.len(),
@@ -476,4 +564,89 @@ pub fn run_shield_daemon(_bpf_obj: Option<&Path>, _mode_override: Option<&str>) 
         "ERROR:".red().bold()
     );
     ExitCode::from(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn vault_targets_protect_secrets_and_skip_public_ssh_files() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+
+        let ssh = home.join(".ssh");
+        fs::create_dir_all(&ssh).unwrap();
+        for f in [
+            "known_hosts",
+            "example-known_hosts",
+            "example.pub",
+            "config",
+            "id_ed25519",
+            "authorized_keys",
+        ] {
+            fs::write(ssh.join(f), "x").unwrap();
+        }
+
+        let aws = home.join(".aws");
+        fs::create_dir_all(&aws).unwrap();
+        fs::write(aws.join("config"), "x").unwrap();
+        fs::write(aws.join("credentials"), "x").unwrap();
+
+        let kube = home.join(".kube");
+        fs::create_dir_all(&kube).unwrap();
+        fs::write(kube.join("config"), "x").unwrap();
+
+        let gnupg = home.join(".gnupg");
+        let gnupg_priv = gnupg.join("private-keys-v1.d");
+        fs::create_dir_all(&gnupg_priv).unwrap();
+        fs::write(gnupg.join("pubring.kbx"), "x").unwrap();
+        fs::write(gnupg_priv.join("abc.key"), "x").unwrap();
+
+        let chrome = home.join(".config/google-chrome/Default");
+        fs::create_dir_all(&chrome).unwrap();
+        fs::write(chrome.join("Login Data"), "x").unwrap();
+
+        let docs = home.join("文档");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("vault.kdbx"), "x").unwrap();
+
+        let protected = vec![
+            "~/.ssh".into(),
+            "~/.aws".into(),
+            "~/.kube".into(),
+            "~/.gnupg".into(),
+            "~/.config/google-chrome/Default/Login Data".into(),
+            "~/文档/*.kdbx".into(),
+        ];
+        let got = collect_vault_file_targets(home, &protected);
+
+        // Must skip directories & public/metadata files
+        for skip in [
+            ssh.clone(),
+            ssh.join("known_hosts"),
+            ssh.join("example-known_hosts"),
+            ssh.join("example.pub"),
+            ssh.join("config"),
+            aws.join("config"),
+            gnupg.join("pubring.kbx"),
+        ] {
+            assert!(!got.contains(&skip), "should not lock {}", skip.display());
+        }
+
+        // Must protect actual secrets
+        for keep in [
+            ssh.join("id_ed25519"),
+            ssh.join("authorized_keys"),
+            aws.join("credentials"),
+            kube.join("config"),
+            gnupg_priv.join("abc.key"),
+            chrome.join("Login Data"),
+            docs.join("vault.kdbx"),
+        ] {
+            assert!(got.contains(&keep), "must lock {}", keep.display());
+        }
+    }
 }
