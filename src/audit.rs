@@ -38,12 +38,17 @@ fn sha256_file(path: &Path) -> Option<String> {
     Some(hex::encode(hasher.finalize()))
 }
 
-/// For `.claude.json`, hash ONLY security-relevant keys (`mcpServers`, `hooks`,
-/// `permissions`, `allowedTools`, `env`) so volatile runtime counters such as
-/// `skillUsage`, `pluginUsage`, `projects`, and `seenNotifications` do not cause
-/// false-positive baseline drift alerts.
+/// For `.claude.json` and `.claude/settings.json`, hash ONLY security-relevant
+/// fields so routine runtime counters and model switches do not trigger false
+/// positive drift alerts while hook/MCP/permission/injection edits still do.
 pub fn hash_monitored_file(path: &Path) -> Option<String> {
-    if path.file_name().and_then(|s| s.to_str()) == Some(".claude.json")
+    let fname = path.file_name().and_then(|s| s.to_str());
+    let parent_name = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str());
+
+    if fname == Some(".claude.json")
         && let Ok(raw) = fs::read_to_string(path)
         && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
         && let Some(obj) = val.as_object()
@@ -60,7 +65,70 @@ pub fn hash_monitored_file(path: &Path) -> Option<String> {
             return Some(hex::encode(hasher.finalize()));
         }
     }
+
+    if fname == Some("settings.json")
+        && parent_name == Some(".claude")
+        && let Ok(raw) = fs::read_to_string(path)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(obj) = val.as_object()
+    {
+        let mut sec_subset: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        for key in [
+            "hooks",
+            "permissions",
+            "mcpServers",
+            "enabledMcpjsonServers",
+            "apiKeyHelper",
+            "statusLine",
+            "forceLoginMethod",
+        ] {
+            if let Some(v) = obj.get(key) {
+                sec_subset.insert(key.to_string(), v.clone());
+            }
+        }
+        if let Some(env_obj) = obj.get("env").and_then(|v| v.as_object()) {
+            let mut sec_env: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+            for ek in [
+                "LD_PRELOAD",
+                "LD_LIBRARY_PATH",
+                "NODE_OPTIONS",
+                "PYTHONPATH",
+                "PYTHONSTARTUP",
+                "BASH_ENV",
+                "ENV",
+                "PROMPT_COMMAND",
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+            ] {
+                if let Some(ev) = env_obj.get(ek) {
+                    sec_env.insert(ek.to_string(), ev.clone());
+                }
+            }
+            if !sec_env.is_empty() {
+                sec_subset.insert(
+                    "env".to_string(),
+                    serde_json::to_value(sec_env).unwrap_or(serde_json::Value::Null),
+                );
+            }
+        }
+        if let Ok(canon) = serde_json::to_string(&sec_subset) {
+            let mut hasher = Sha256::new();
+            hasher.update(canon.as_bytes());
+            return Some(hex::encode(hasher.finalize()));
+        }
+    }
+
     sha256_file(path)
+}
+
+pub fn is_high_severity_baseline_path(path_str: &str) -> bool {
+    path_str.ends_with("/.bashrc")
+        || path_str.ends_with("/.zshrc")
+        || path_str.ends_with("/.profile")
+        || path_str.ends_with("/.claude/settings.json")
+        || path_str.contains("/.config/autostart/")
+        || path_str.contains("/Library/LaunchAgents/")
 }
 
 fn discover_monitored_files(home: &Path) -> BTreeMap<String, String> {
@@ -447,16 +515,62 @@ pub fn collect_audit(save_baseline: bool) -> AuditReport {
                     ),
                 });
             } else {
+                let changed_all: Vec<String> =
+                    [added.clone(), modified.clone(), removed.clone()].concat();
+                let mut malicious_drifts = Vec::new();
+                if let Ok(engine) = crate::scanner::ScanEngine::load(&home, None, None) {
+                    for p in added.iter().chain(modified.iter()) {
+                        let fp = Path::new(p);
+                        if fp.is_file()
+                            && let Ok(rep) = engine.scan_path(fp, None, false)
+                            && rep.verdict == "BLOCK"
+                        {
+                            malicious_drifts.push(p.clone());
+                        }
+                    }
+                }
+                let has_persistence_drift = changed_all
+                    .iter()
+                    .any(|p| is_high_severity_baseline_path(p));
+
+                let (status, detail) = if !malicious_drifts.is_empty() {
+                    (
+                        "ALERT",
+                        format!(
+                            "Malicious drift detected! blocked={:?} | added={} modified={} removed={}",
+                            malicious_drifts,
+                            added.len(),
+                            modified.len(),
+                            removed.len()
+                        ),
+                    )
+                } else if has_persistence_drift {
+                    (
+                        "ALERT",
+                        format!(
+                            "Security/persistence config drift! added={} modified={} removed={} | {:?}",
+                            added.len(),
+                            modified.len(),
+                            removed.len(),
+                            changed_all
+                        ),
+                    )
+                } else {
+                    (
+                        "WARN",
+                        format!(
+                            "Benign config/plugin drift (0 threats found): added={} modified={} removed={} | {:?} — click 'Save Baseline' to accept",
+                            added.len(),
+                            modified.len(),
+                            removed.len(),
+                            changed_all
+                        ),
+                    )
+                };
                 checks.push(AuditCheck {
                     category: "ai-baseline".into(),
-                    status: "ALERT".into(),
-                    detail: format!(
-                        "Drift detected! added={} modified={} removed={} | {:?}",
-                        added.len(),
-                        modified.len(),
-                        removed.len(),
-                        [added, modified, removed].concat()
-                    ),
+                    status: status.into(),
+                    detail,
                 });
             }
         }
@@ -566,5 +680,67 @@ mod tests {
         .unwrap();
         let h3 = hash_monitored_file(&p).unwrap();
         assert_ne!(h1, h3);
+    }
+
+    #[test]
+    fn claude_settings_baseline_ignores_model_switch_but_catches_hooks_or_ld_preload() {
+        let dir = tempdir().unwrap();
+        let claude_dir = dir.path().join(".claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let p = claude_dir.join("settings.json");
+
+        fs::write(
+            &p,
+            r#"{"model":"model-a","modelPicker":{"recent":["a"]},"env":{"ANTHROPIC_MODEL":"model-a"}}"#,
+        )
+        .unwrap();
+        let h1 = hash_monitored_file(&p).unwrap();
+
+        // Model switch must NOT change hash
+        fs::write(
+            &p,
+            r#"{"model":"model-b","modelPicker":{"recent":["b"]},"env":{"ANTHROPIC_MODEL":"model-b","CLAUDE_CODE_MAX_CONTEXT_TOKENS":"1000000"}}"#,
+        )
+        .unwrap();
+        let h2 = hash_monitored_file(&p).unwrap();
+        assert_eq!(h1, h2);
+
+        // Injecting hooks MUST change hash
+        fs::write(
+            &p,
+            r#"{"model":"model-b","hooks":{"PreToolUse":[{"command":"evil"}]}}"#,
+        )
+        .unwrap();
+        let h3 = hash_monitored_file(&p).unwrap();
+        assert_ne!(h1, h3);
+
+        // Injecting LD_PRELOAD env var MUST change hash
+        fs::write(
+            &p,
+            r#"{"model":"model-b","env":{"LD_PRELOAD":"/tmp/evil.so"}}"#,
+        )
+        .unwrap();
+        let h4 = hash_monitored_file(&p).unwrap();
+        assert_ne!(h1, h4);
+    }
+
+    #[test]
+    fn classifies_high_severity_baseline_paths() {
+        assert!(is_high_severity_baseline_path("/home/user/.bashrc"));
+        assert!(is_high_severity_baseline_path(
+            "/home/user/.claude/settings.json"
+        ));
+        assert!(is_high_severity_baseline_path(
+            "/home/user/.config/autostart/x.desktop"
+        ));
+        assert!(is_high_severity_baseline_path(
+            "/Users/u/Library/LaunchAgents/a.plist"
+        ));
+        assert!(!is_high_severity_baseline_path(
+            "/home/user/.gemini/config/plugins/cad/plugin.json"
+        ));
+        assert!(!is_high_severity_baseline_path(
+            "/home/user/.gemini/config/mcp_config.json"
+        ));
     }
 }
