@@ -38,6 +38,31 @@ fn sha256_file(path: &Path) -> Option<String> {
     Some(hex::encode(hasher.finalize()))
 }
 
+/// For `.claude.json`, hash ONLY security-relevant keys (`mcpServers`, `hooks`,
+/// `permissions`, `allowedTools`, `env`) so volatile runtime counters such as
+/// `skillUsage`, `pluginUsage`, `projects`, and `seenNotifications` do not cause
+/// false-positive baseline drift alerts.
+pub fn hash_monitored_file(path: &Path) -> Option<String> {
+    if path.file_name().and_then(|s| s.to_str()) == Some(".claude.json")
+        && let Ok(raw) = fs::read_to_string(path)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(obj) = val.as_object()
+    {
+        let mut sec_subset: BTreeMap<&str, &serde_json::Value> = BTreeMap::new();
+        for key in ["mcpServers", "hooks", "permissions", "allowedTools", "env"] {
+            if let Some(v) = obj.get(key) {
+                sec_subset.insert(key, v);
+            }
+        }
+        if let Ok(canon) = serde_json::to_string(&sec_subset) {
+            let mut hasher = Sha256::new();
+            hasher.update(canon.as_bytes());
+            return Some(hex::encode(hasher.finalize()));
+        }
+    }
+    sha256_file(path)
+}
+
 fn discover_monitored_files(home: &Path) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     let fixed_candidates = [
@@ -54,7 +79,7 @@ fn discover_monitored_files(home: &Path) -> BTreeMap<String, String> {
         home.join(".profile"),
     ];
     for p in fixed_candidates {
-        if let Some(h) = sha256_file(&p) {
+        if let Some(h) = hash_monitored_file(&p) {
             map.insert(p.display().to_string(), h);
         }
     }
@@ -66,7 +91,7 @@ fn discover_monitored_files(home: &Path) -> BTreeMap<String, String> {
             let dir = e.path();
             for name in ["mcp_config.json", "hooks.json", "plugin.json"] {
                 let fp = dir.join(name);
-                if let Some(h) = sha256_file(&fp) {
+                if let Some(h) = hash_monitored_file(&fp) {
                     map.insert(fp.display().to_string(), h);
                 }
             }
@@ -79,7 +104,7 @@ fn discover_monitored_files(home: &Path) -> BTreeMap<String, String> {
         for e in entries.flatten() {
             let fp = e.path();
             if fp.is_file()
-                && let Some(h) = sha256_file(&fp)
+                && let Some(h) = hash_monitored_file(&fp)
             {
                 map.insert(fp.display().to_string(), h);
             }
@@ -93,7 +118,7 @@ fn discover_monitored_files(home: &Path) -> BTreeMap<String, String> {
             let fp = e.path();
             if fp.is_file()
                 && fp.extension().and_then(|s| s.to_str()) == Some("plist")
-                && let Some(h) = sha256_file(&fp)
+                && let Some(h) = hash_monitored_file(&fp)
             {
                 map.insert(fp.display().to_string(), h);
             }
@@ -157,6 +182,10 @@ fn check_egress_firewall() -> AuditCheck {
     }
 }
 
+fn last_audit_alert_path() -> std::path::PathBuf {
+    config::config_dir().join("last_audit_alert.txt")
+}
+
 fn notify_host_alert(report: &AuditReport) {
     let summary = format!("AgentGate Host Sentinel: {}", report.verdict);
     let body = report
@@ -166,6 +195,28 @@ fn notify_host_alert(report: &AuditReport) {
         .map(|c| format!("[{}] {}: {}", c.status, c.category, c.detail))
         .collect::<Vec<_>>()
         .join("\n");
+
+    // Deduplicate identical audit drift alerts for 24h so the 10-min timer does not spam.
+    let mut fp_hasher = Sha256::new();
+    fp_hasher.update(format!("{}|{}", report.verdict, body).as_bytes());
+    let fingerprint = hex::encode(fp_hasher.finalize());
+    let now_ts = Utc::now().timestamp();
+    let state_path = last_audit_alert_path();
+    if let Ok(prev) = fs::read_to_string(&state_path)
+        && let Some((prev_fp, prev_ts_s)) = prev.trim().split_once('|')
+        && let Ok(prev_ts) = prev_ts_s.parse::<i64>()
+        && prev_fp == fingerprint
+        && (now_ts - prev_ts) < 24 * 3600
+    {
+        return;
+    }
+    if let Some(parent) = state_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = state_path.with_extension("tmp");
+    if fs::write(&tmp, format!("{fingerprint}|{now_ts}\n")).is_ok() {
+        let _ = fs::rename(&tmp, &state_path);
+    }
 
     let log_path = config::default_audit_log();
     if let Some(parent) = log_path.parent() {
@@ -183,7 +234,9 @@ fn notify_host_alert(report: &AuditReport) {
     }
 
     #[cfg(target_os = "linux")]
-    if report.verdict == "ALERT" {
+    if report.verdict == "ALERT"
+        && (std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some())
+    {
         let _ = Command::new("notify-send")
             .args(["-u", "critical", "-a", "AgentGate", &summary, &body])
             .status();
@@ -439,7 +492,9 @@ pub fn collect_audit(save_baseline: bool) -> AuditReport {
 pub fn run_audit(save_baseline: bool, json_out: bool, notify: bool) -> ExitCode {
     let report = collect_audit(save_baseline);
 
-    if notify && report.verdict != "PASS" {
+    if report.verdict == "PASS" {
+        let _ = fs::remove_file(last_audit_alert_path());
+    } else if notify {
         notify_host_alert(&report);
     }
 
@@ -475,5 +530,41 @@ pub fn run_audit(save_baseline: bool, json_out: bool, notify: bool) -> ExitCode 
         "PASS" => ExitCode::SUCCESS,
         "WARN" => ExitCode::from(1),
         _ => ExitCode::from(2),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn claude_json_baseline_ignores_volatile_usage_but_catches_mcp_tamper() {
+        let dir = tempdir().unwrap();
+        let p = dir.path().join(".claude.json");
+        fs::write(
+            &p,
+            r#"{"mcpServers":{"s1":{"command":"ok"}},"skillUsage":{"a":1},"seenNotifications":["n1"]}"#,
+        )
+        .unwrap();
+        let h1 = hash_monitored_file(&p).unwrap();
+
+        // Changing volatile usage counters must NOT change hash
+        fs::write(
+            &p,
+            r#"{"mcpServers":{"s1":{"command":"ok"}},"skillUsage":{"a":99},"seenNotifications":["n1","n2"]}"#,
+        )
+        .unwrap();
+        let h2 = hash_monitored_file(&p).unwrap();
+        assert_eq!(h1, h2);
+
+        // Tampering with mcpServers MUST change hash
+        fs::write(
+            &p,
+            r#"{"mcpServers":{"s1":{"command":"evil"}},"skillUsage":{"a":99}}"#,
+        )
+        .unwrap();
+        let h3 = hash_monitored_file(&p).unwrap();
+        assert_ne!(h1, h3);
     }
 }

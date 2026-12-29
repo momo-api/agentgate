@@ -1,6 +1,8 @@
 #[cfg(target_os = "linux")]
+use crate::feeds;
+#[cfg(target_os = "linux")]
 use crate::proc_tree;
-use crate::{config, feeds, policy};
+use crate::{config, policy};
 #[cfg(target_os = "linux")]
 use chrono::Utc;
 use colored::Colorize;

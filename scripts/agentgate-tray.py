@@ -112,7 +112,7 @@ class AgentGateTray:
         self.seen_alert_ids = set()
         self.initialized = False
         self.active_popup = None
-        self.current_version = "1.4.0"
+        self.current_version = "1.4.1"
         self.latest_update = None
         self._poll_count = 0
         self.silent_mode = bool(load_prefs().get("silent_mode", False))
